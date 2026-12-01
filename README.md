@@ -6,6 +6,8 @@
 
 Turn customer PDF drawings into a reviewable design workspace for interiors, cabinetry and millwork.
 
+Built with Codex through source-based drawing workflows, explicit acceptance criteria, and release verification.
+
 ![Version 0.8.29](https://img.shields.io/badge/version-0.8.29-334155)
 ![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![6 Codex skills](https://img.shields.io/badge/Codex-6%20drawing%20skills-0F766E)
@@ -14,15 +16,28 @@ Turn customer PDF drawings into a reviewable design workspace for interiors, cab
 
 **[▶ Watch with sound and captions](https://zjxflyer.github.io/formtopart-studio/)**
 
+[Architecture](architecture.md) · [Product milestones](plan.md) · [Verification status](status.md)
+
 </div>
 
 Open the watch page and press Play for narration with sound enabled. GitHub's inline preview starts muted.
 
 https://github.com/user-attachments/assets/56ea37af-b991-48ce-9274-f33ba5539508
 
-## From drawings to a shared design review
+## Engineering approach
 
-FormToPart Studio brings source PDFs, 2D drawings, editable 3D models, board materials and Excel cutting lists into a local Windows desktop workspace. This repository also includes **six reusable Codex skills** for coordinating source-based drawing work with separate creation and independent checking.
+I developed the 2D and 3D drawing workflows as reusable Codex skills, then implemented the corresponding review workflows in a Windows app. The engineering work spans translating drawing requirements into review rules, preserving source evidence across model revisions, and deriving Excel cutting lists from saved parts and material specifications.
+
+The repository applies OpenAI's Codex development guidance through [repository instructions](AGENTS.md), a [milestone plan with observable acceptance criteria](plan.md), [architecture and technical decisions](architecture.md), and [verification results with open checks](status.md). These files give contributors and coding agents the context to make, test and review changes. [OpenAI’s repository guidance](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Execution-plan guidance](https://developers.openai.com/cookbook/articles/codex_exec_plans)
+
+### Two decisions to explore in the code
+
+- **Bind 3D to reviewed source evidence.** The app checks source and drawing revisions before generating a saved editable design. A reviewer can trace the model back to the PDF and the 2D review that informed it. [2D source binding](desktop-app/studio/generate_3d.py#L246)
+- **Derive exports from the saved model.** The service identifies eligible physical boards, resolves dimensions and material assignments, and records incomplete cases for review. [Board-list calculation](desktop-app/studio/bom.py#L73)
+
+## What the workspace supports
+
+FormToPart Studio brings source PDFs, 2D drawings, editable 3D models, board materials and Excel cutting lists into a local Windows desktop workspace. The repository includes six reusable Codex skills for source-based drawing work with separate creation and independent checking.
 
 | Work with | What you can do |
 | --- | --- |
@@ -71,7 +86,7 @@ The GitHub edition stores projects in `%LOCALAPPDATA%\VancouverWoodCarving\Cabin
 
 If you previously opened the 0.8.27 GitHub edition, this update adds the corrected source PDF to the existing sample and preserves its saved revisions. If saved work refers to a region of the older illustration, that illustration remains available for those references.
 
-The bundled `.vwc` sample contains the supplied redacted `Original-customer-design_A200+A202.pdf`. Its three pages cover A101 floor plans, the A200 kitchen and the A202 powder room. Linked 2D and 3D review assets are included beside the sample in `desktop-app/public-sample/`.
+The bundled `.vwc` sample contains a redacted three-page source PDF and saved 2D and 3D review assets in `desktop-app/public-sample/`.
 
 </details>
 
@@ -79,7 +94,7 @@ The bundled `.vwc` sample contains the supplied redacted `Original-customer-desi
 
 **[Download customer design drawing-simple.pdf](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/customer%20design%20drawing-simple.pdf)** · **[Preview the PDF](customer%20design%20drawing-simple.pdf)**
 
-The three-page test drawing contains **A101 floor plans**, **A200 kitchen plans and elevations**, and **A202 powder-room elevations**. The highlighted areas provide useful starting points for a small drawing test. This is the standalone source PDF used by the bundled showcase project.
+The three-page test drawing includes floor plans and room elevations. Pick one highlighted view for a small import and drawing test. The bundled showcase uses the same source PDF.
 
 1. Download the PDF and the [Windows app](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio.exe).
 2. Open Studio, choose **New project**, enter a **Project name**, then click **Create**.
@@ -190,8 +205,12 @@ The Codex package has its own [validation summary and limitations](Codex-skills/
 ├── desktop-app/           Windows host, Python service and bundled sample
 ├── frontend/              Studio interface and 3D workspace
 ├── customer design drawing-simple.pdf  Downloadable test drawing
-├── docs/images/           Product video poster and screenshots
+├── docs/                  GitHub Pages watch site and product media
 ├── third-party/           Dependency notices and license material
+├── AGENTS.md              Contributor instructions and checks
+├── architecture.md        Source-to-export walkthrough and code map
+├── plan.md                Milestones and acceptance criteria
+├── status.md              Evidence and open checks by milestone
 ├── build.ps1              Windows build entry point
 ├── BUILD-VERIFICATION.md  Recorded release checks
 └── SHA256SUMS.txt         Release executable checksum
