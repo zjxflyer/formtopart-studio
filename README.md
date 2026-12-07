@@ -22,12 +22,7 @@ Built with Codex through source-based drawing workflows, explicit acceptance cri
 
 ## Four-stage workflow
 
-```mermaid
-flowchart LR
-    PDF["1. Upload PDF"] --> Two["2. Create & review 2D"]
-    Two -->|"User starts 3D"| Three["3. 3D & materials"]
-    Three --> Excel["4. Cutting list Excel"]
-```
+![Four Studio stages: Upload PDF, Create & review 2D, user-started 3D & materials, and Cutting list Excel](docs/images/workflow-1.0.png)
 
 | Stage | User action | What Studio does |
 | --- | --- | --- |
@@ -40,17 +35,7 @@ flowchart LR
 
 The same bounded workflow applies to a single 2D view, such as a kitchen elevation, and to a single 3D draft, such as that kitchen's cabinet geometry.
 
-```mermaid
-flowchart LR
-    Manager["2D or 3D Drawing Manager"] -->|"Agent.as_tool()"| Draw["Drawing Agent"]
-    Draw --> Candidate["Studio saves the candidate and renders"]
-    Candidate --> Dispatch["Manager delegates independent review"]
-    Dispatch -->|"Agent.as_tool()"| Check["Check Agent"]
-    Check --> Verdict{"Studio validates the check"}
-    Verdict -->|"Pass"| Done["Ready for review"]
-    Verdict -->|"Needs repair and one cycle remains"| Manager
-    Verdict -->|"No cycles remain"| Hold["Held for review"]
-```
+![The manager calls the Drawing Agent and Check Agent. Studio validates the check and either passes it, allows one repair and recheck, or holds it for review](docs/images/create-and-check-1.0.png)
 
 The Python backend enforces queue order and the two-cycle limit per 2D view or 3D draft. It can resume an interrupted check against the saved candidate. The manager delegates the allowed step through the SDK, and Studio binds each check to the evidence and candidate it actually reviewed.
 
