@@ -26,7 +26,11 @@ https://github.com/user-attachments/assets/56ea37af-b991-48ce-9274-f33ba5539508
 
 GitHub’s inline preview starts muted. [Watch with sound and captions](https://zjxflyer.github.io/formtopart-studio/).
 
-## Four-stage workflow
+<a name="four-stage-workflow"></a>
+
+## FormToPart Workflow
+
+**Customer PDF → 2D drawings and review → 3D model and materials → Excel cutting list**
 
 ![Four Studio stages: Upload PDF, Create & review 2D, user-started 3D & materials, and Cutting list Excel](docs/images/workflow-1.0.png)
 
