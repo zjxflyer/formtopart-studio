@@ -20,6 +20,12 @@ Built with Codex through source-based drawing workflows, explicit acceptance cri
 
 </div>
 
+## Product walkthrough
+
+https://github.com/user-attachments/assets/56ea37af-b991-48ce-9274-f33ba5539508
+
+GitHub’s inline preview starts muted. [Watch with sound and captions](https://zjxflyer.github.io/formtopart-studio/).
+
 ## Four-stage workflow
 
 ![Four Studio stages: Upload PDF, Create & review 2D, user-started 3D & materials, and Cutting list Excel](docs/images/workflow-1.0.png)
@@ -43,22 +49,13 @@ The Python backend enforces queue order and the two-cycle limit per 2D view or 3
 
 [SDK implementation](desktop-app/studio/drawing_agents.py) · [Architecture and SDK guide mapping](architecture.md#agents-sdk-drawing-jobs) · [Scripted SDK tests](desktop-app/tests/test_drawing_agents_upgrade.py) · [Verification status](status.md)
 
-## Product walkthrough
-
-Open the watch page and press Play for narration with sound enabled. GitHub's inline preview starts muted.
-
-https://github.com/user-attachments/assets/56ea37af-b991-48ce-9274-f33ba5539508
-
 ## Engineering approach
 
-I developed the 2D and 3D drawing workflows as reusable Codex skills, then implemented the corresponding review workflows in a Windows app. The engineering work spans translating drawing requirements into review rules, preserving source evidence across model revisions, and deriving Excel cutting lists from saved parts and material specifications.
+Studio applies the source-mapping and review procedures documented in the reusable Codex drawing skills to a Windows design-review workflow. The local Python service retains the link from each reviewed 2D view to the customer PDF and revalidates that source and revision when saving an editable 3D design. Excel cutting lists come from eligible parts and material specifications in the saved model, with incomplete board data flagged for review. [Drawing skills](Codex-skills/README.md) · [Data flow by stage](architecture.md#trace-a-project-through-the-code)
 
-The repository applies OpenAI's Codex development guidance through [repository instructions](AGENTS.md), a [milestone plan with observable acceptance criteria](plan.md), [architecture and technical decisions](architecture.md), and [verification results with open checks](status.md). These files give contributors and coding agents the context to make, test and review changes. [OpenAI’s repository guidance](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Execution-plan guidance](https://developers.openai.com/cookbook/articles/codex_exec_plans)
+Each stage’s manager delegates through the OpenAI Agents SDK using `Agent.as_tool()`. The specialist tools call Studio’s existing generation and validation functions with structured inputs. Operation-scoped SQLite sessions retain agent turns, and local traces capture agent, tool, and guardrail activity without recording customer content. [SDK implementation and guide mapping](architecture.md#agents-sdk-drawing-jobs)
 
-### Two decisions to explore in the code
-
-- **Bind 3D to reviewed source evidence.** The app checks source and drawing revisions before generating a saved editable design. A reviewer can trace the model back to the PDF and the 2D review that informed it. [2D source binding](desktop-app/studio/generate_3d.py#L246)
-- **Derive exports from the saved model.** The service identifies eligible physical boards, resolves dimensions and material assignments, and records incomplete cases for review. [Board-list calculation](desktop-app/studio/bom.py#L73)
+The repository’s Codex development workflow records implementation rules, measurable acceptance criteria, architecture decisions, and verification results. The verification record lists scripted SDK coverage and identifies open live-generation and interactive WebView2 checks. [Repository instructions](AGENTS.md) · [Milestones and acceptance criteria](plan.md) · [Verification status](status.md) · [OpenAI’s repository guidance](https://learn.chatgpt.com/docs/agent-configuration/agents-md) · [Execution-plan guidance](https://developers.openai.com/cookbook/articles/codex_exec_plans)
 
 ## What the workspace supports
 
