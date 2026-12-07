@@ -1,1 +1,1 @@
-dfed7c56815d562112bd60b354688e034064a6eb74ed8b4b423bd5ed5422c1b2  FormToPart-Studio.exe
+874c6e89b0a94abb8c4950eec78d22d0ea938f43382dc960137f615a6e85eb38  FormToPart-Studio.exe
