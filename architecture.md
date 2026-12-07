@@ -37,6 +37,18 @@ The [2D workflow](desktop-app/studio/autonomous_2d.py) qualifies source scope an
 
 The [3D workflow](desktop-app/studio/generate_3d.py) uses the existing manual generation routes. Studio checks that the 2D queue has finished and verifies the selected source. Each independent 3D item has a durable allowance tied to its operation. A resumed sequence reuses finished children and verifies a pinned candidate before completing an interrupted check. Completed legacy 2D group receipts retain their original verification path.
 
+### OpenAI Agents SDK patterns in Studio
+
+| SDK pattern | Studio implementation | Official guide |
+| --- | --- | --- |
+| Agents as tools | A stage manager calls the scoped Drawing Agent or Check Agent with `Agent.as_tool()`. The backend selects the allowed step. | [Agent orchestration](https://openai.github.io/openai-agents-python/multi_agent/) |
+| Runner | `Runner.run()` runs intake and delegated workflows. The backend owns the durable queue, cycle limits, and evidence validation. | [Running agents](https://openai.github.io/openai-agents-python/running_agents/) |
+| SQLite sessions | `SQLiteSession` stores manager turns scoped to the operation. Studio separately tracks its drawing checkpoints. | [Sessions](https://openai.github.io/openai-agents-python/sessions/) |
+| Local tracing | Studio records agent, tool, and guardrail spans in `agents-trace.jsonl` without request or artifact contents. | [Tracing](https://openai.github.io/openai-agents-python/tracing/) |
+| Blocking input guardrail | `run_in_parallel=False` screens **Describe your changes** before the API creates a drawing job. | [Guardrails](https://openai.github.io/openai-agents-python/guardrails/#execution-modes) |
+
+See the [SDK implementation](desktop-app/studio/drawing_agents.py) and the [change request route](desktop-app/studio/server.py#L2009). Users review and apply previews through Studio's application controls. The [scripted SDK tests](desktop-app/tests/test_drawing_agents_upgrade.py) exercise delegation, sessions, tracing, and blocked requests. Live OpenAI generation and a fresh interactive WebView2 drawing job remain open in the [verification record](status.md#december-7-2026--studio-10).
+
 ## Trace a project through the code
 
 | Stage | Code to read | What a reviewer can verify |

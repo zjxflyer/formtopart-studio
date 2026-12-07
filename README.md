@@ -12,7 +12,7 @@ Built with Codex through source-based drawing workflows, explicit acceptance cri
 ![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![6 Codex skills](https://img.shields.io/badge/Codex-6%20drawing%20skills-0F766E)
 
-**[Build the Windows app](#build-on-windows)** · **[Test PDF](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/customer%20design%20drawing-simple.pdf)** · **[Skills ZIP](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/Codex-Drawing-Workflow-v7.zip)** · **[Build from source](#build-on-windows)** · **[Workflow handbook](Codex-skills/handbook/Drawing-Workflow-Handbook.pdf)**
+**[Download Windows EXE (1.0)](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/FormToPart-Studio.exe)** · **[Test PDF](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/customer%20design%20drawing-simple.pdf)** · **[Skills ZIP](https://github.com/zjxflyer/formtopart-studio/releases/download/v0.8.29/Codex-Drawing-Workflow-v7.zip)** · **[Build from source](#build-on-windows)** · **[Workflow handbook](Codex-skills/handbook/Drawing-Workflow-Handbook.pdf)**
 
 **[▶ Watch with sound and captions](https://zjxflyer.github.io/formtopart-studio/)**
 
@@ -20,15 +20,49 @@ Built with Codex through source-based drawing workflows, explicit acceptance cri
 
 </div>
 
+## Four-stage workflow
+
+```mermaid
+flowchart LR
+    PDF["1. Upload PDF"] --> Two["2. Create & review 2D"]
+    Two -->|"User starts 3D"| Three["3. 3D & materials"]
+    Three --> Excel["4. Cutting list Excel"]
+```
+
+| Stage | User action | What Studio does |
+| --- | --- | --- |
+| **Upload PDF** | Import the original customer drawing. | Stores the source and renders page previews locally. |
+| **Create & review 2D** | Start the drawing queue and review the results. | The 2D Drawing Manager delegates creation and independent checking for each plan or elevation. Studio checks the assembled views for correspondence. |
+| **3D & materials** | Start 3D manually after the 2D queue finishes. Review the model and choose materials. | The 3D Drawing Manager delegates model creation and checking against the selected 2D evidence. |
+| **Cutting list Excel** | Review board sizes and material assignments, then export. | Derives Excel rows from the saved model, board specifications, and selected scope using application rules. |
+
+## How the drawing agents work
+
+The same bounded workflow applies to a single 2D view, such as a kitchen elevation, and to a single 3D draft, such as that kitchen's cabinet geometry.
+
+```mermaid
+flowchart LR
+    Manager["2D or 3D Drawing Manager"] -->|"Agent.as_tool()"| Draw["Drawing Agent"]
+    Draw --> Candidate["Studio saves the candidate and renders"]
+    Candidate --> Dispatch["Manager delegates independent review"]
+    Dispatch -->|"Agent.as_tool()"| Check["Check Agent"]
+    Check --> Verdict{"Studio validates the check"}
+    Verdict -->|"Pass"| Done["Ready for review"]
+    Verdict -->|"Needs repair and one cycle remains"| Manager
+    Verdict -->|"No cycles remain"| Hold["Held for review"]
+```
+
+The Python backend enforces queue order and the two-cycle limit per 2D view or 3D draft. It can resume an interrupted check against the saved candidate. The manager delegates the allowed step through the SDK, and Studio binds each check to the evidence and candidate it actually reviewed.
+
+**Where the user stays in control.** Submitting **Describe your changes** runs a blocking drawing-input guardrail before Studio creates a job. An allowed request goes to the relevant drawing manager and produces a preview for the user to review and apply. A blocked request creates no drawing job. The initial 3D build begins with a separate user action after the 2D queue finishes.
+
+[SDK implementation](desktop-app/studio/drawing_agents.py) · [Architecture and SDK guide mapping](architecture.md#agents-sdk-drawing-jobs) · [Scripted SDK tests](desktop-app/tests/test_drawing_agents_upgrade.py) · [Verification status](status.md)
+
+## Product walkthrough
+
 Open the watch page and press Play for narration with sound enabled. GitHub's inline preview starts muted.
 
 https://github.com/user-attachments/assets/56ea37af-b991-48ce-9274-f33ba5539508
-
-## What changed in 1.0
-
-The existing Step 2 and Step 3 controls now use separate OpenAI Agents SDK drawing managers. The 2D manager completes and checks each plan or elevation before proceeding, with an independent two-cycle allowance per view. Studio checks the assembled views for correspondence. Open Step 3 and use its existing generation action after the 2D queue has finished. Each eligible 3D draft has its own two-cycle allowance.
-
-**Describe your changes** screens submitted text before queuing work. Accepted requests follow the existing preview and apply flow. See [architecture.md](architecture.md) for the manager, specialist tools, sessions, tracing, and guardrail entry points.
 
 ## Engineering approach
 
@@ -68,9 +102,9 @@ FormToPart Studio brings source PDFs, 2D drawings, editable 3D models, board mat
 
 | Download | Start here if you want to… |
 | --- | --- |
-| **[Build the Windows app](#build-on-windows)** | Run Studio and explore the built-in demo. The prebuilt app does not require Python, Node.js or the development build tools. |
+| **[Download Windows EXE (1.0)](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/FormToPart-Studio.exe)** | Run Studio and explore the built-in demo. The prebuilt app does not require Python, Node.js or the development build tools. |
 | **[Test drawing PDF](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/customer%20design%20drawing-simple.pdf)** | Try importing a three-page customer drawing, then test AI drawing work with the app or Codex skills. See [sample test steps](#test-with-the-sample-pdf). |
-| **[Codex skills ZIP](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/Codex-Drawing-Workflow-v7.zip)** | Use the six drawing skills in Codex with your own source files. See [installation below](#start-with-the-skills). |
+| **[Codex skills ZIP](https://github.com/zjxflyer/formtopart-studio/releases/download/v0.8.29/Codex-Drawing-Workflow-v7.zip)** | Use the six drawing skills in Codex with your own source files. See [installation below](#start-with-the-skills). |
 | **[Build from source](#build-on-windows)** | Inspect the complete published source or build Studio on Windows. See [build instructions](#build-on-windows) and [licensing](#review-scope-attribution-and-licensing). |
 
 See **[all releases and assets](https://github.com/zjxflyer/formtopart-studio/releases)** for release notes and checksums.
@@ -79,7 +113,7 @@ See **[all releases and assets](https://github.com/zjxflyer/formtopart-studio/re
 
 **Requirements:** 64-bit Windows and the Microsoft Edge WebView2 Runtime.
 
-1. Download **[FormToPart-Studio.exe](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio.exe)** from the latest release. A [SHA-256 checksum](SHA256SUMS.txt) is included for verification.
+1. Download **[FormToPart-Studio.exe](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/FormToPart-Studio.exe)** from the root of the `main` branch and verify it against [SHA256SUMS.txt](SHA256SUMS.txt).
 2. Open the EXE. Studio 1.0 starts on the home screen.
 3. Click **Open project**, or select **West 15th Avenue — Kitchen & Powder Room**, to open the bundled sample on page 1 of its original PDF.
 4. Review the PDF pages, then click **Continue to Step 2** to explore the reviewed drawings. The sample also includes an editable 3D model and an Excel cutting list.
@@ -102,7 +136,7 @@ The bundled `.vwc` sample contains a redacted three-page source PDF and saved 2D
 
 The three-page test drawing includes floor plans and room elevations. Pick one highlighted view for a small import and drawing test. The bundled showcase uses the same source PDF.
 
-1. Download the PDF and the [Build the Windows app](#build-on-windows).
+1. Download the PDF and the [Download Windows EXE (1.0)](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/FormToPart-Studio.exe).
 2. Open Studio, choose **New project**, enter a **Project name**, then click **Create**.
 3. In Step 1, click **Import source** (or **Add original PDF**) and select the downloaded PDF. Wait for the first-page preview.
 4. Browse all three source pages. Use page 2 for the kitchen or page 3 for the powder room, then click **Continue to Step 2** to continue the drawing workflow.
@@ -130,7 +164,7 @@ The **[Drawing Workflow — Effective Version 7](Codex-skills/README.md)** packa
 
 **Requirements:** Codex and Python 3.10+ for the verification and installation helper.
 
-1. Download **[Codex-Drawing-Workflow-v7.zip](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/Codex-Drawing-Workflow-v7.zip)** and extract the complete package to a stable folder.
+1. Download **[Codex-Drawing-Workflow-v7.zip](https://github.com/zjxflyer/formtopart-studio/releases/download/v0.8.29/Codex-Drawing-Workflow-v7.zip)** and extract the complete package to a stable folder.
 2. Open the extracted folder in Codex. Read the **[handbook PDF](Codex-skills/handbook/Drawing-Workflow-Handbook.pdf)** or its **[editable Markdown version](Codex-skills/handbook/Drawing-Workflow-Handbook.md)**.
 3. Paste the following request into Codex to install with the package's **[guarded installation procedure](Codex-skills/RESTORE.md)**:
 
@@ -224,7 +258,7 @@ The Codex package has its own [validation summary and limitations](Codex-skills/
 └── SHA256SUMS.txt         Release executable checksum
 ```
 
-The executable is distributed through **[GitHub Releases](https://github.com/zjxflyer/formtopart-studio/releases)**; it is excluded from the source tree.
+The [Studio 1.0 executable](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/FormToPart-Studio.exe) and its checksum are in the root of the main branch. The [0.8.29 release](https://github.com/zjxflyer/formtopart-studio/releases/tag/v0.8.29) contains the earlier Windows package and the Codex skills ZIP.
 
 ## Review scope, attribution and licensing
 
