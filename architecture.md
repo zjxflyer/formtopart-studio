@@ -11,10 +11,31 @@ flowchart LR
     M3 --> X[Scoped Excel board list]
     UI[Windows WebView2 and React UI] --> API[Local FastAPI service]
     API --> DB[Local project files and SQLite revisions]
-    API --> AI[OpenAI Responses API for AI actions]
+    API --> AI[Agents SDK for drawing jobs]
 ```
 
-The C# [WebView2 host](desktop-app/desktop-host/StudioWindow.cs) displays the [React workspace](frontend/src/studio/StudioApp.tsx). The [launcher](desktop-app/run_studio.py) binds the FastAPI service to `127.0.0.1`. The [repository layer](desktop-app/studio/repository.py) stores project state and revisions in per-project SQLite files alongside source assets. Import, preview and review of saved work use local data. For AI generation, the [gateway](desktop-app/studio/ai.py) sends task-specific inputs to the OpenAI Responses API and parses structured results. The [credential module](desktop-app/credentials.py) uses Windows DPAPI to protect saved keys.
+The C# [WebView2 host](desktop-app/desktop-host/StudioWindow.cs) displays the [React workspace](frontend/src/studio/StudioApp.tsx). The [launcher](desktop-app/run_studio.py) binds the FastAPI service to `127.0.0.1`. The [repository layer](desktop-app/studio/repository.py) stores project state and revisions in per-project SQLite files alongside source assets. Import, preview and review of saved work use local data. The [gateway](desktop-app/studio/ai.py) sends task-specific inputs to the OpenAI Responses API and parses structured results. The [credential module](desktop-app/credentials.py) uses Windows DPAPI to protect saved keys.
+
+## Agents SDK drawing jobs
+
+```mermaid
+flowchart LR
+    Form[Describe your changes] --> Gate[Blocking drawing input guardrail]
+    Gate --> Queue[Existing Studio job queue]
+    Build[Manual Stage 2 or Stage 3 action] --> Queue
+    Queue --> Manager[2D or 3D Drawing Manager]
+    Manager --> Creator[Drawing Agent as a tool]
+    Manager --> Reviewer[Independent Check Agent as a tool]
+    Creator --> Candidate[Typed candidate and saved renders]
+    Candidate --> Reviewer
+    Reviewer --> Receipt[Evidence and review receipt]
+```
+
+[Studio's SDK runtime](desktop-app/studio/drawing_agents.py) uses `Agent`, `Agent.as_tool()`, `Runner`, `SQLiteSession`, tracing, and a blocking input guardrail. A manager delegates the allowed step. Specialist function tools run the existing structured drawing or review requests. The existing geometry, renderer, repository, and source validators own their respective contracts. The SDK session stores workflow turns scoped to the operation. The local trace records agent, tool, and guardrail spans without recording request or artifact contents.
+
+The [2D workflow](desktop-app/studio/autonomous_2d.py) qualifies source scope and extracts shared evidence before running individual output views. Each view reserves its own budget, writes actual PDF/PNG/SVG, and receives an independent check. After the views finish, the read-only correspondence check compares the assembled outputs with the original source crops. Held or incomplete results retain their review status. The [view queue](desktop-app/studio/view_queue.py) holds per-view cycle records and presents assembled artifacts through the existing working-result API.
+
+The [3D workflow](desktop-app/studio/generate_3d.py) uses the existing manual generation routes. Studio checks that the 2D queue has finished and verifies the selected source. Each independent 3D item has a durable allowance tied to its operation. A resumed sequence reuses finished children and verifies a pinned candidate before completing an interrupted check. Completed legacy 2D group receipts retain their original verification path.
 
 ## Trace a project through the code
 

@@ -16,7 +16,8 @@ import time
 import uuid
 
 MAX_GROUP_CYCLES=2
-OPERATIONS={'create_2d','repair_2d','corrective_2d','recompile_2d','manual_update_2d'}
+OPERATIONS={'create_2d','repair_2d','corrective_2d','recompile_2d','manual_update_2d','create_3d','repair_3d'}
+INITIAL_OPERATIONS={'create_2d','create_3d'}
 
 
 class DrawingCycleError(ValueError):
@@ -124,7 +125,7 @@ class DrawingCycleBudget:
                 seen.add(cycle['lease_id'])
                 if cycle['operation'] not in OPERATIONS or cycle['state'] not in ('reserved','candidate_ready','reviewed','failed'):
                     raise DrawingCycleError('Invalid drawing-cycle phase')
-                if index==1 and cycle['operation']!='create_2d':raise DrawingCycleError('An initial drawing must establish the group')
+                if index==1 and cycle['operation'] not in INITIAL_OPERATIONS:raise DrawingCycleError('An initial drawing must establish the scope')
                 candidate=cycle['candidate_sha256'];review=cycle['review']
                 if candidate is not None and not _sha(candidate):raise DrawingCycleError('Invalid candidate binding in drawing-cycle ledger')
                 if cycle['state'] in ('candidate_ready','reviewed') and candidate is None:raise DrawingCycleError('Drawing-cycle candidate binding is missing')
@@ -163,7 +164,7 @@ class DrawingCycleBudget:
         with self._locked():
             data=self._read()
             if data is None:
-                if operation!='create_2d':raise DrawingCycleError('A repair/correction cannot initialize a fresh drawing-cycle ledger')
+                if operation not in INITIAL_OPERATIONS:raise DrawingCycleError('A repair/correction cannot initialize a fresh drawing-cycle ledger')
                 data=self._new()
             if len(data['cycles'])>=MAX_GROUP_CYCLES:raise DrawingCycleError('The complete2D view group has exhausted its TWO drawing cycles')
             if data['cycles'] and data['cycles'][-1]['state'] not in ('reviewed','failed'):
@@ -172,6 +173,11 @@ class DrawingCycleBudget:
                 'metadata':metadata,'state':'reserved','candidate_sha256':None,'review':None,'failure':None}
             data['cycles'].append(lease);data['reserved_count']=len(data['cycles']);self._write(data)
         self.active_lease_id=lease['lease_id'];return dict(lease)
+
+    def pin_scope(self):
+        with self._locked():
+            if self._read() is None:
+                self._write(self._new())
 
     def _change(self,lease_id,apply):
         self._assert_sources()
@@ -187,6 +193,15 @@ class DrawingCycleBudget:
             if cycle['state']!='reserved':raise DrawingCycleError('A cycle cannot publish multiple changed candidates')
             cycle['candidate_sha256']=candidate_sha256;cycle['state']='candidate_ready'
         self._change(lease_id,apply)
+
+    def pin_check_packet(self, lease_id, packet_sha256):
+        if not _sha(packet_sha256):
+            raise DrawingCycleError("A check packet needs a verified hash.")
+        def apply(cycle):
+            if cycle["state"] != "candidate_ready" or "check_packet_sha256" in cycle["metadata"]:
+                raise DrawingCycleError("The candidate check packet has already been bound.")
+            cycle["metadata"]["check_packet_sha256"] = packet_sha256
+        self._change(lease_id, apply)
 
     def note_review(self,lease_id,*,candidate_sha256,artifacts_sha256,report_sha256,verdict,accepted):
         if any(not _sha(value) for value in (candidate_sha256,artifacts_sha256,report_sha256)) or type(accepted) is not bool:

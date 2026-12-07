@@ -1,5 +1,13 @@
 # FormToPart Studio verification
 
+## Version 1.0 · December 7, 2026
+
+The Windows x64 build used Python 3.13.1, PyInstaller 6.21.0, OpenAI Agents SDK 0.26.2, and the locked frontend dependencies. Dependency consistency, TypeScript checking, both frontend builds, and native host compilation passed. Inspection of the final executable found the pinned SDK metadata and the Studio drawing manager and view queue modules.
+
+The final executable passed all 21 synthetic native self-checks. In a fresh offline Windows profile, Studio reported version 1.0 with the autonomous 2D backend, served its home endpoint, and exposed the bundled sample at revision 1 with its original PDF. The isolated launch and self-test made zero paid API calls. [Executable SHA-256](SHA256SUMS.txt) · [Source and workflow test results](status.md)
+
+## 0.8.29 baseline
+
 For 0.8.29, the release passed 21 native self-checks and 39 startup, navigation, and package checks. Tests used the packaged WebView2 window in an isolated Windows profile. On first launch and relaunch, Studio stayed on the home screen with the sample listed. The project card, **Open project**, and the project chooser each opened Step 1 on page 1 of the original PDF. All three previews matched the expected renders. **Continue to Step 2** opened the reviewed drawings. The gear opened **Assistant settings**, and its credential state matched before and after the test.
 
 ## 0.8.28 source replacement

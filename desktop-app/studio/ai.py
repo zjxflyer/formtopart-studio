@@ -403,17 +403,26 @@ class StudioAIGateway:
             if not api_key:
                 raise AIError("Save an OpenAI API key in Key Setup first. / 请先在密钥工具中保存 OpenAI API 密钥。", "configuration")
             from openai import OpenAI
-            from httpx import Timeout
+            from httpx2 import Timeout
             # A dense technical model can reason before producing its first text.
             # Streaming keeps the response active; zero retries prevents a second
             # charged generation after an ambiguous network/read timeout.
             client = OpenAI(api_key=api_key, timeout=Timeout(900, connect=30, write=60, pool=30), max_retries=0)
         self.client, self.model, self.effort = client, model, effort
+        self.agents_enabled = real_client
+        self._agent_api_key = api_key
         self.stream = real_client if stream is None else stream
         self.enable_drafting = real_client if enable_drafting is None else enable_drafting
         # Explicit opt-in diagnostic artifacts contain model/source data only.
         # Production does not log API bodies, headers, credentials or proposals.
         self.diagnostic_sink = diagnostic_sink
+
+    def agent_client(self):
+        from httpx2 import Timeout
+        from openai import AsyncOpenAI
+
+        return AsyncOpenAI(api_key=self._agent_api_key, timeout=Timeout(900, connect=30, write=60, pool=30),
+                           max_retries=0)
 
     def _document_inputs(self, documents: list[dict]) -> list[dict]:
         if not documents or len(documents) > MAX_DOCUMENTS:

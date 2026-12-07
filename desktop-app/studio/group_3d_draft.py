@@ -91,6 +91,51 @@ def _owned_run(repository, project_id, token, *parts):
     return directory
 
 
+def _verify_assembled_group(folder, ledger, model, receipt, row, group, documents, project_id, run_id, source_hash):
+    from .api_drawing_workflow import ReviewReport
+    from .view_queue import ViewQueue, correspondence_binding, validate_correspondence
+
+    if receipt.get("cycle_unit") != "view":
+        raise ValueError("The 2D result is missing its per-view evidence.")
+    manifest = json.loads(_owned_file(folder, "working-result.json", 1024 * 1024))
+    queue = ViewQueue(ledger, project_id, documents, group.index.views, migrate=False)
+    artifacts = receipt["artifacts"]
+    manifest_artifacts = [item for item in artifacts if item["path"].endswith((".pdf", ".png"))]
+    if manifest.get("schema") != "formtopart-working-drawings/2" or manifest.get("artifacts") != manifest_artifacts:
+        raise ValueError("The assembled working artifacts differ from the drawing receipt.")
+    expected = set()
+    for drawing in model.drawings:
+        selected = queue.read(drawing.id)
+        if not selected or drawing_hash(selected[0]) != drawing_hash(drawing):
+            raise ValueError("An assembled view differs from its independently checked candidate.")
+        expected.update((item["artifact_id"], item["view_id"], item["sha256"]) for item in selected[1])
+        if row.get("accepted") is True and not selected[2]:
+            raise ValueError("An assembled passing view lacks its individual acceptance.")
+    actual = set()
+    for item in artifacts:
+        name = item["artifact_id"]
+        if item["path"] != name or not re.fullmatch(r"cycle-[12]-[a-f0-9]{20}\.(pdf|png|svg)", name):
+            raise ValueError("Invalid assembled drawing artifact.")
+        if hashlib.sha256(_owned_file(folder, name, 32 * 1024 * 1024)).hexdigest() != item["sha256"]:
+            raise ValueError("The assembled drawing artifact changed after review.")
+        actual.add((name, item["view_id"], item["sha256"]))
+    if actual != expected or len(actual) != len(artifacts):
+        raise ValueError("The assembled working drawing set is incomplete.")
+    summary = receipt.get("assembled_correspondence")
+    checked = row.get("accepted") is True
+    if checked:
+        if not summary or summary.get("accepted") is not True:
+            raise ValueError("The 2D group lacks accepted cross-view correspondence.")
+        if json.loads(_owned_file(folder, "assembled-correspondence.json", 8 * 1024 * 1024)) != summary:
+            raise ValueError("The recorded cross-view report changed.")
+        report = ReviewReport.model_validate(summary["report"])
+        bindings = correspondence_binding(model, artifacts, project_id, run_id, source_hash,
+                                          report.bindings.profile_sha256)
+        if not validate_correspondence(report, model, documents, artifacts, bindings):
+            raise ValueError("The 2D group no longer matches its cross-view report.")
+    return content_hash([drawing_hash(view) for view in model.drawings]), summary, artifacts
+
+
 def group_draft_source(repository, project, source_job, group_id):
     project_id, documents = project["id"], project["documents"]
     if (source_job.get("project_id") != project_id or not source_job.get("grouped_2d")
@@ -110,24 +155,36 @@ def group_draft_source(repository, project, source_job, group_id):
         raise ValueError("The saved group no longer matches the original PDF mapping")
 
     ledger = _pinned_group_ledger(plan_path, project_id, documents, group, row)
-    cycle = ledger.snapshot()["latest_cycle"] if ledger else None
-    if not cycle or cycle["state"] != "reviewed" or cycle["number"] != row.get("cycle_count"):
-        raise ValueError("The selected 2D group has no complete recorded drawing cycle")
-    cycle_number = cycle["number"]
-    run_id = cycle["metadata"].get("run_id", "")
-    history = row.get("artifact_run_ids") or [source_job["id"].split(".", 1)[1]]
-    token = next((token for token in history if run_id == f"{project_id}.{token}.{group_id}"), None)
-    if token is None:
-        raise ValueError("The drawing cycle belongs to a different group run")
-    folder = _owned_run(repository, project_id, token, "groups", group_id)
+    per_view = row.get("cycle_unit") == "view"
+    if per_view:
+        if not ledger:
+            raise ValueError("The source group is missing its drawing scope.")
+        token = row.get("view_result_run_id")
+        if token not in row.get("artifact_run_ids", []):
+            raise ValueError("The assembled 2D result is outside this group's recorded runs.")
+        folder = _owned_run(repository, project_id, token, "groups", group_id)
+        run_id = f"{project_id}.{token}.{group_id}"
+    else:
+        cycle = ledger.snapshot()["latest_cycle"] if ledger else None
+        if not cycle or cycle["state"] != "reviewed" or cycle["number"] != row.get("cycle_count"):
+            raise ValueError("The selected 2D group has no complete recorded drawing cycle")
+        cycle_number = cycle["number"]
+        run_id = cycle["metadata"].get("run_id", "")
+        history = row.get("artifact_run_ids") or [source_job["id"].split(".", 1)[1]]
+        token = next((token for token in history if run_id == f"{project_id}.{token}.{group_id}"), None)
+        if token is None:
+            raise ValueError("The drawing cycle belongs to a different group run")
+        folder = _owned_run(repository, project_id, token, "groups", group_id)
     model_blob = _owned_file(folder, "candidate-model.json", 32 * 1024 * 1024)
     model = validate_model(json.loads(model_blob))
     receipt = json.loads(_owned_file(folder, "workflow-receipt.json", 8 * 1024 * 1024))
     checked = row.get("accepted") is True
     if (receipt.get("schema") != "vwc-autonomous2d/1" or receipt.get("source_set_sha256") != source_hash
-            or receipt.get("accepted") is not checked or cycle["review"].get("accepted") is not checked
-            or receipt.get("latest_complete_output_cycle") != cycle_number or model.source_2d_binding is not None):
+            or receipt.get("accepted") is not checked or model.source_2d_binding is not None):
         raise ValueError("The complete drawing receipt no longer agrees with the group")
+    if not per_view and (cycle["review"].get("accepted") is not checked
+                         or receipt.get("latest_complete_output_cycle") != cycle_number):
+        raise ValueError("The complete drawing receipt no longer agrees with its cycle")
     planned = {v.id: (v.document_id, v.page, v.kind) for v in group.index.views}
     modeled = {v.id: (v.document_id, v.page, v.kind) for v in model.views}
     drawn = {v.id: (v.document_id, v.page, v.kind) for v in model.drawings}
@@ -141,32 +198,38 @@ def group_draft_source(repository, project, source_job, group_id):
                    or view.review_hash != digest or (view.review_status == "passed") != checked
                    for view, digest in zip(model.drawings, hashes))):
         raise ValueError("The group model or drawing identities differ from the reviewed set")
-    inventory = json.loads(_owned_file(folder, "native-inventory.json", 128 * 1024 * 1024))
-    plan = json.loads(_owned_file(folder, f"cycle-{cycle_number}-plan.json", 8 * 1024 * 1024))
-    candidate = content_hash({"inventory": inventory_identity(inventory), "plan": plan, "drawings": hashes})
-    reports = [report for report in receipt.get("reports", [])
-               if report.get("bindings", {}).get("candidate_sha256") == candidate]
-    if (candidate != cycle["candidate_sha256"] or not reports or content_hash(reports) != cycle["review"]["report_sha256"]
-            or any(report["bindings"].get("project_id") != project_id or report["bindings"].get("run_id") != run_id
-                   or report["bindings"].get("source_set_sha256") != source_hash for report in reports)):
-        raise ValueError("The group candidate no longer matches its independent review")
-
-    manifest = json.loads(_owned_file(folder, f"cycle-{cycle_number}-working-result.json", 1024 * 1024))
-    artifacts = manifest.get("artifacts", [])
-    published = {(artifact["artifact_id"], artifact["view_id"], artifact["sha256"]) for artifact in receipt["artifacts"]}
-    available = set()
-    for artifact in artifacts:
-        name, view_id, digest = artifact["artifact_id"], artifact["view_id"], artifact["sha256"]
-        match = re.fullmatch(rf"cycle-{cycle_number}-[a-f0-9]{{20}}\.(pdf|png)", name)
-        if not match or artifact["path"] != name or (name, view_id, digest) not in published:
-            raise ValueError("The working drawing files differ from the recorded review")
-        blob = _owned_file(folder, name, 32 * 1024 * 1024)
-        if hashlib.sha256(blob).hexdigest() != digest:
-            raise ValueError("A working drawing file changed after review")
-        available.add((view_id, match[1]))
-    expected = {(view_id, suffix) for view_id in drawn for suffix in ("pdf", "png")}
-    if manifest.get("cycle") != cycle_number or available != expected or len(artifacts) != len(expected):
-        raise ValueError("The selected group has an incomplete working drawing set")
+    if per_view:
+        candidate, review_pin, artifacts = _verify_assembled_group(folder, ledger, model, receipt, row,
+                                                                  group, documents, project_id, run_id, source_hash)
+    else:
+        inventory = json.loads(_owned_file(folder, "native-inventory.json", 128 * 1024 * 1024))
+        plan = json.loads(_owned_file(folder, f"cycle-{cycle_number}-plan.json", 8 * 1024 * 1024))
+        candidate = content_hash({"inventory": inventory_identity(inventory), "plan": plan, "drawings": hashes})
+        reports = [report for report in receipt.get("reports", [])
+                   if report.get("bindings", {}).get("candidate_sha256") == candidate]
+        if (candidate != cycle["candidate_sha256"] or not reports or content_hash(reports) != cycle["review"]["report_sha256"]
+                or any(report["bindings"].get("project_id") != project_id or report["bindings"].get("run_id") != run_id
+                       or report["bindings"].get("source_set_sha256") != source_hash for report in reports)):
+            raise ValueError("The group candidate no longer matches its independent review")
+    
+        manifest = json.loads(_owned_file(folder, f"cycle-{cycle_number}-working-result.json", 1024 * 1024))
+        artifacts = manifest.get("artifacts", [])
+        published = {(artifact["artifact_id"], artifact["view_id"], artifact["sha256"]) for artifact in receipt["artifacts"]}
+        available = set()
+        for artifact in artifacts:
+            name, view_id, digest = artifact["artifact_id"], artifact["view_id"], artifact["sha256"]
+            match = re.fullmatch(rf"cycle-{cycle_number}-[a-f0-9]{{20}}\.(pdf|png)", name)
+            if not match or artifact["path"] != name or (name, view_id, digest) not in published:
+                raise ValueError("The working drawing files differ from the recorded review")
+            blob = _owned_file(folder, name, 32 * 1024 * 1024)
+            if hashlib.sha256(blob).hexdigest() != digest:
+                raise ValueError("A working drawing file changed after review")
+            available.add((view_id, match[1]))
+        expected = {(view_id, suffix) for view_id in drawn for suffix in ("pdf", "png")}
+        if manifest.get("cycle") != cycle_number or available != expected or len(artifacts) != len(expected):
+            raise ValueError("The selected group has an incomplete working drawing set")
+    
+        review_pin = cycle["review"]
 
     correspondence = [view.model_dump() for view in group.source_views]
     if {view["view_id"] for view in correspondence} != set(drawn):
@@ -185,7 +248,7 @@ def group_draft_source(repository, project, source_job, group_id):
             or evidence.get("views") != correspondence):
         raise ValueError("The original group source correspondence has changed")
     pin = content_hash({"model": hashlib.sha256(model_blob).hexdigest(), "candidate": candidate,
-                        "review": cycle["review"], "evidence": hashlib.sha256(evidence_blob).hexdigest(),
+                        "review": review_pin, "evidence": hashlib.sha256(evidence_blob).hexdigest(),
                         "working_artifacts": artifacts})
     return GroupDraftSource(model, group.label, checked, correspondence, pin)
 
@@ -270,10 +333,23 @@ def checked_draft_model(repository, project, job, source):
     attempt, report = attempts[-1], reports[-1]
     candidate_hash = content_hash(model.model_dump())
     bindings = report.get("bindings", {})
+    review_run_id = job["id"]
+    if bindings.get("run_id") != review_run_id:
+        key = receipt.get("reused_review_cycle_key", "")
+        prior_run = bindings.get("run_id", "")
+        if (not re.fullmatch(r"[a-f0-9]{64}", key)
+                or attempt.get("attempt") not in (1, 2)
+                or not re.fullmatch(re.escape(project["id"]) + r"\.[a-f0-9]{32}", prior_run)):
+            raise ValueError("The reused 3D review is outside its original operation.")
+        from .view_queue import read_json
+        review_file = repository.directory(project["id"]) / "3d-cycles" / f'{key}-{attempt["attempt"]}.review.json'
+        if read_json(review_file) != report:
+            raise ValueError("The reused 3D review no longer matches the retained report.")
+        review_run_id = prior_run
     if (receipt.get("source_2d_sha256") != content_hash(source_model.model_dump())
             or attempt.get("accepted") is not True or attempt.get("candidate_sha256") != candidate_hash
             or report.get("verdict") not in ("PASS", "PASS_WITH_LIMITS") or report.get("target") != "3d"
-            or bindings.get("candidate_sha256") != candidate_hash or bindings.get("run_id") != job["id"]
+            or bindings.get("candidate_sha256") != candidate_hash or bindings.get("run_id") != review_run_id
             or bindings.get("project_id") != project["id"]
             or bindings.get("source_set_sha256") != content_hash({doc["id"]: doc["sha256"] for doc in documents})):
         raise ValueError("The saved 3D model no longer matches its independent review.")

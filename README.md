@@ -8,11 +8,11 @@ Turn customer PDF drawings into a reviewable design workspace for interiors, cab
 
 Built with Codex through source-based drawing workflows, explicit acceptance criteria, and release verification.
 
-![Version 0.8.29](https://img.shields.io/badge/version-0.8.29-334155)
+![Version 1.0](https://img.shields.io/badge/version-1.0-334155)
 ![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D4)
 ![6 Codex skills](https://img.shields.io/badge/Codex-6%20drawing%20skills-0F766E)
 
-**[Windows app](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio.exe)** · **[Test PDF](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/customer%20design%20drawing-simple.pdf)** · **[Skills ZIP](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/Codex-Drawing-Workflow-v7.zip)** · **[Source ZIP](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio-v0.8.29-Source.zip)** · **[Workflow handbook](Codex-skills/handbook/Drawing-Workflow-Handbook.pdf)**
+**[Build the Windows app](#build-on-windows)** · **[Test PDF](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/customer%20design%20drawing-simple.pdf)** · **[Skills ZIP](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/Codex-Drawing-Workflow-v7.zip)** · **[Build from source](#build-on-windows)** · **[Workflow handbook](Codex-skills/handbook/Drawing-Workflow-Handbook.pdf)**
 
 **[▶ Watch with sound and captions](https://zjxflyer.github.io/formtopart-studio/)**
 
@@ -23,6 +23,12 @@ Built with Codex through source-based drawing workflows, explicit acceptance cri
 Open the watch page and press Play for narration with sound enabled. GitHub's inline preview starts muted.
 
 https://github.com/user-attachments/assets/56ea37af-b991-48ce-9274-f33ba5539508
+
+## What changed in 1.0
+
+The existing Step 2 and Step 3 controls now use separate OpenAI Agents SDK drawing managers. The 2D manager completes and checks each plan or elevation before proceeding, with an independent two-cycle allowance per view. Studio checks the assembled views for correspondence. Open Step 3 and use its existing generation action after the 2D queue has finished. Each eligible 3D draft has its own two-cycle allowance.
+
+**Describe your changes** screens submitted text before queuing work. Accepted requests follow the existing preview and apply flow. See [architecture.md](architecture.md) for the manager, specialist tools, sessions, tracing, and guardrail entry points.
 
 ## Engineering approach
 
@@ -62,10 +68,10 @@ FormToPart Studio brings source PDFs, 2D drawings, editable 3D models, board mat
 
 | Download | Start here if you want to… |
 | --- | --- |
-| **[Windows app](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio.exe)** | Run Studio and explore the built-in demo. The prebuilt app does not require Python, Node.js or the development build tools. |
+| **[Build the Windows app](#build-on-windows)** | Run Studio and explore the built-in demo. The prebuilt app does not require Python, Node.js or the development build tools. |
 | **[Test drawing PDF](https://github.com/zjxflyer/formtopart-studio/raw/refs/heads/main/customer%20design%20drawing-simple.pdf)** | Try importing a three-page customer drawing, then test AI drawing work with the app or Codex skills. See [sample test steps](#test-with-the-sample-pdf). |
 | **[Codex skills ZIP](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/Codex-Drawing-Workflow-v7.zip)** | Use the six drawing skills in Codex with your own source files. See [installation below](#start-with-the-skills). |
-| **[Source ZIP](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio-v0.8.29-Source.zip)** | Inspect the complete published source or build Studio on Windows. See [build instructions](#build-on-windows) and [licensing](#review-scope-attribution-and-licensing). |
+| **[Build from source](#build-on-windows)** | Inspect the complete published source or build Studio on Windows. See [build instructions](#build-on-windows) and [licensing](#review-scope-attribution-and-licensing). |
 
 See **[all releases and assets](https://github.com/zjxflyer/formtopart-studio/releases)** for release notes and checksums.
 
@@ -74,7 +80,7 @@ See **[all releases and assets](https://github.com/zjxflyer/formtopart-studio/re
 **Requirements:** 64-bit Windows and the Microsoft Edge WebView2 Runtime.
 
 1. Download **[FormToPart-Studio.exe](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio.exe)** from the latest release. A [SHA-256 checksum](SHA256SUMS.txt) is included for verification.
-2. Open the EXE. Studio 0.8.29 starts on the home screen.
+2. Open the EXE. Studio 1.0 starts on the home screen.
 3. Click **Open project**, or select **West 15th Avenue — Kitchen & Powder Room**, to open the bundled sample on page 1 of its original PDF.
 4. Review the PDF pages, then click **Continue to Step 2** to explore the reviewed drawings. The sample also includes an editable 3D model and an Excel cutting list.
 5. Choose **New project** to work with your own PDF. Configure your own OpenAI API key through the **Assistant settings** gear to enable AI drawing actions.
@@ -84,7 +90,7 @@ See **[all releases and assets](https://github.com/zjxflyer/formtopart-studio/re
 
 The GitHub edition stores projects in `%LOCALAPPDATA%\VancouverWoodCarving\CabinetStudioGitHub\projects` by default.
 
-If you previously opened the 0.8.27 GitHub edition, this update adds the corrected source PDF to the existing sample and preserves its saved revisions. If saved work refers to a region of the older illustration, that illustration remains available for those references.
+If you previously opened the 0.8.27 GitHub edition, Studio opens the corrected source PDF for the existing sample and preserves its saved revisions. If saved work refers to a region of the older illustration, that illustration remains available for those references.
 
 The bundled `.vwc` sample contains a redacted three-page source PDF and saved 2D and 3D review assets in `desktop-app/public-sample/`.
 
@@ -96,7 +102,7 @@ The bundled `.vwc` sample contains a redacted three-page source PDF and saved 2D
 
 The three-page test drawing includes floor plans and room elevations. Pick one highlighted view for a small import and drawing test. The bundled showcase uses the same source PDF.
 
-1. Download the PDF and the [Windows app](https://github.com/zjxflyer/formtopart-studio/releases/latest/download/FormToPart-Studio.exe).
+1. Download the PDF and the [Build the Windows app](#build-on-windows).
 2. Open Studio, choose **New project**, enter a **Project name**, then click **Create**.
 3. In Step 1, click **Import source** (or **Add original PDF**) and select the downloaded PDF. Wait for the first-page preview.
 4. Browse all three source pages. Use page 2 for the kitchen or page 3 for the powder room, then click **Continue to Step 2** to continue the drawing workflow.
@@ -173,7 +179,7 @@ Install **Python 3.13 x64**, **Node.js 24**, **pnpm 10.15.1** and **.NET Framewo
 .\build.ps1
 ```
 
-The build restores pinned dependencies and the Microsoft WebView2 SDK, compiles the Studio interface and standalone 3D viewer, and packages the Windows host. Use `-Python` or `-Pnpm` to specify an executable path. The output is `desktop-app/dist/FormToPart-Studio-v0.8.29-GitHub.exe`.
+The build restores pinned dependencies and the Microsoft WebView2 SDK, compiles the Studio interface and standalone 3D viewer, and packages the Windows host. Use `-Python` or `-Pnpm` to specify an executable path. The output is `desktop-app/dist/FormToPart-Studio-v1.0-GitHub.exe`.
 
 <details>
 <summary>Run the packaged native self-test</summary>
@@ -181,7 +187,7 @@ The build restores pinned dependencies and the Microsoft WebView2 SDK, compiles 
 This check creates a small synthetic project and writes a JSON receipt in a new temporary directory.
 
 ```powershell
-$app = (Resolve-Path 'desktop-app/dist/FormToPart-Studio-v0.8.29-GitHub.exe').Path
+$app = (Resolve-Path 'desktop-app/dist/FormToPart-Studio-v1.0-GitHub.exe').Path
 $testDir = Join-Path $env:TEMP ('FormToPart-self-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testDir | Out-Null
 $receipt = Join-Path $testDir 'studio-self-test.json'
@@ -192,6 +198,8 @@ Get-Content -LiteralPath $receipt
 </details>
 
 ## Verification
+
+The version 1.0 Windows executable passed its 21 native checks and an offline startup check against the bundled sample. Scripted workflow checks cover the stage managers, guardrail, drawing order, and interruption recovery. [Version 1.0 verification](status.md) · [Executable checksum](SHA256SUMS.txt)
 
 [Recorded release verification](BUILD-VERIFICATION.md) documents **21 native self-checks** and **39 startup, navigation and package checks** for release 0.8.29, together with earlier source-replacement, sample-upgrade and export checks.
 
@@ -227,3 +235,4 @@ The sample architectural design is credited to **STRUC DESIGN AND BUILD LTD**. T
 This snapshot contains **no separate license grant for the application source or included skills**. Public availability does not by itself grant reuse or redistribution rights. Dependency licenses and acknowledgments are listed in **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** and `third-party/`.
 
 For questions or reproducible problems, **[open an issue](https://github.com/zjxflyer/formtopart-studio/issues)** and include the Studio version, steps to reproduce and relevant redacted screenshots.
+

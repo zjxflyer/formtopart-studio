@@ -53,7 +53,7 @@ try {
     Invoke-BuildTool $venvPython @('desktop-app/tools/build_desktop_host.py')
 
     $versionFile = Join-Path $PSScriptRoot 'desktop-app/studio/server.py'
-    $versionMatch = [regex]::Match((Get-Content -LiteralPath $versionFile -Raw), '(?m)^VERSION\s*=\s*"(\d+\.\d+\.\d+)"')
+    $versionMatch = [regex]::Match((Get-Content -LiteralPath $versionFile -Raw), '(?m)^VERSION\s*=\s*"(\d+\.\d+(?:\.\d+)?)"')
     if (-not $versionMatch.Success) { throw 'The Studio version could not be read from source.' }
     $name = 'FormToPart-Studio-v' + $versionMatch.Groups[1].Value + '-GitHub'
     Invoke-BuildTool $venvPython @('desktop-app/build_studio.py', '--github', '--github-sample-dir', 'desktop-app/public-sample', '--name', $name)

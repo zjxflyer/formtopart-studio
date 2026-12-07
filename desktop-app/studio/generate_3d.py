@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import re
 import io
 import json
 import math
@@ -435,8 +436,12 @@ def _candidate(proposal,current,source,binding,aliases,documents,*,camera_bases=
     return candidate,scene
 
 
-def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,instruction='',selection='',screenshot=None,screenshot_type='image/png',progress=None,check_control=None,preview_only=False,source_correspondence=()):
+def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,instruction='',selection='',screenshot=None,screenshot_type='image/png',progress=None,check_control=None,preview_only=False,source_correspondence=(),cycle_root=None,operation_scope=None):
     """At most two geometry proposals and two independently requested checks."""
+    from .drawing_agents import drawing_manager, request_step
+    from .drawing_cycle_budget import DrawingCycleBudget
+    from .view_queue import file_hash, read_json, write_json
+
     started=time.perf_counter()
     if not isinstance(instruction,str) or len(instruction)>8000 or not isinstance(selection,str) or len(selection)>500:
         raise ValueError('Keep3D instructions within8000 characters and selection within500 characters')
@@ -467,6 +472,17 @@ def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,i
         proposal_prompt, check_prompt = PROPOSE_PROMPT, CHECK_PROMPT
     output=Path(output_dir);output.mkdir(parents=True,exist_ok=True)
     artifacts=[];pins={};usage=[];reports=[];attempts=[];calls=0;candidate=None;previous=None;feedback=[]
+    scope_id = content_hash({"source": source_digest, "source_drawings": [drawing_hash(v) for v in source.drawings],
+                             "operation": operation_scope, "preview": preview_only, "instruction": instruction,
+                             "selection": selection, "screenshot": _sha(screenshot) if screenshot else None})
+    manager = drawing_manager(gateway, "3D", output, scope_id)
+    budget_views = [{"id": view.id, "document_id": view.document_id, "page": view.page,
+                     "region": view.region, "kind": view.kind} for view in source.drawings]
+    budget = (DrawingCycleBudget(Path(cycle_root) / f"{scope_id}.json", project_id=project_id,
+                                 documents=documents, required_views=budget_views)
+              if cycle_root is not None else None)
+    attempt = 0
+
     source_pins={d['id']:(d['sha256'],str(d['local_path'])) for d in documents}
     profile=content_hash({'proposal':proposal_prompt,'check':check_prompt,'rules':RULES_3D})
     preview_model = None
@@ -521,7 +537,10 @@ def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,i
         unchanged()
         if calls>=MAX_3D_CALLS:raise ValueError('The bounded3D request allowance is exhausted')
         calls+=1;pending_receipt()
-        try:value,run=gateway._request(schema,prompt,content,progress=lambda *_:control())
+        try:
+            value, run = request_step(manager, "check" if kind == "check" else "drawing",
+                                      "3D output", attempt + 1, kind, gateway, schema, prompt,
+                                      content, lambda *_:control())
         except Exception as error:
             if getattr(error,'usage',None):usage.append({**error.usage,'kind':kind,'failed':True})
             save('usage-3d.json',usage);pending_receipt('failed',error)
@@ -574,45 +593,102 @@ def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,i
                                      for view in source.drawings if view.pending or view.review_issues},
             authority='Original PDF and working 2D evidence for a separate review draft. Preserve the original 2D review status.')
     accepted=False;repair_content=[]
-    for attempt in range(MAX_3D_ATTEMPTS):
-        emit('creating_3d',15+attempt*40)
-        try:
-            proposal=call(proposal_schema,proposal_prompt,[_text({**base_context,'attempt':attempt+1,
-                'previous_unaccepted_proposal':previous,'repair_feedback':feedback}),*original_content,*source_content,*repair_content],'geometry')
-        except (AIError, ValueError):
-            if not preview_only or preview_model is None:
-                raise
-            unchanged()
-            feedback=[{'kind':'3d_repair_unavailable','message':'The second build could not be completed. The first draft is still available.'}]
-            attempts.append({'attempt':attempt+1,'geometry_valid':False,'issues':feedback})
-            break
+    first_attempt = 0
+    pending = None
+    stored_check = None
+    if budget:
+        snapshot = budget.snapshot()
+        pending = snapshot["latest_cycle"]
+        first_attempt = snapshot["cycles_used"]
+        if pending and pending["state"] in ("candidate_ready", "reviewed"):
+            stored_check = read_json(budget.path.with_name(f"{scope_id}-{pending['number']}.candidate.json"))
+            if content_hash(stored_check) != pending["candidate_sha256"]:
+                raise ValueError("The previous 3D candidate checkpoint changed.")
+            first_attempt -= 1
+        elif pending and pending["state"] == "reserved":
+            budget.note_failure(pending["lease_id"], phase="creating_3d", category="interrupted")
+            pending = None
+        if first_attempt >= MAX_3D_ATTEMPTS:
+            raise AIError("This 3D item has exhausted its two drawing cycles.", "invalid_output")
+
+    for attempt in range(first_attempt, MAX_3D_ATTEMPTS):
+        resume_check = stored_check is not None
+        lease = pending if resume_check else (budget.reserve("create_3d" if attempt == 0 else "repair_3d",
+                                                               {"run_id": run_id}) if budget else None)
+
+        if resume_check:
+            proposal = proposal_schema.model_validate(stored_check["proposal"])
+        else:
+            emit('creating_3d',15+attempt*40)
+            try:
+                proposal=call(proposal_schema,proposal_prompt,[_text({**base_context,'attempt':attempt+1,
+                    'previous_unaccepted_proposal':previous,'repair_feedback':feedback}),*original_content,*source_content,*repair_content],'geometry')
+            except (AIError, ValueError) as error:
+                if budget:
+                    budget.note_failure(lease['lease_id'], phase='creating_3d', category=getattr(error, 'category', 'validation'))
+                if not preview_only or preview_model is None:
+                    raise
+                unchanged()
+                feedback=[{'kind':'3d_repair_unavailable','message':'The second build could not be completed. The first draft is still available.'}]
+                attempts.append({'attempt':attempt+1,'geometry_valid':False,'issues':feedback})
+                break
         previous=proposal.model_dump()
         try:
             proposed_candidate, proposed_scene = _candidate(proposal,current,source,binding,aliases,documents,camera_bases=camera_bases)
             source_scenes = {ident: source_review_scene(proposed_scene, check['source_view_id'])
                              for ident, check in source_checks.items()}
         except ValueError as error:
+            if budget and not resume_check:
+                budget.note_failure(lease["lease_id"], phase="validating_3d", category="validation")
+            if resume_check:
+                raise
             feedback=[{'kind':'host_validation','message':str(error)[:2000]}]
             attempts.append({'attempt':attempt+1,'geometry_valid':False,'issues':feedback});continue
         candidate, scene = proposed_candidate, proposed_scene
         rendered=[];emit('rendering_3d',38+attempt*40)
-        for ident in ('AXON','PLAN','FRONT','RIGHT'):
-            control()
-            camera=GENERIC_VIEWS[ident]
-            data=render_scene_png(scene,camera['right'],camera['up'],ident,hide_occluded_edges=preview_only)
-            rendered.append(store('3d-'+str(attempt+1)+'-'+ident+'.png',data,ident,'actual_3d_png'))
-        for ident, check in source_checks.items():
-            control()
-            camera = camera_bases[check['source_view_id']]
-            data = render_scene_png(source_scenes[ident], camera['right'], camera['up'], ident, hide_occluded_edges=True)
-            rendered.append(store(f'3d-{attempt+1}-source-{_sha(ident.encode())[:16]}.png', data, ident, 'actual_source_3d_png'))
+        if resume_check:
+            runs = output.parent.parent
+            token = stored_check["run_token"]
+            if not re.fullmatch(r"[a-f0-9]{32}", token):
+                raise ValueError("The 3D checkpoint has an invalid run identity.")
+            prior = (runs / token / "3d").resolve()
+            if prior.parent.parent != runs.resolve():
+                raise ValueError("The 3D checkpoint is outside this project run folder.")
+            for item in stored_check["renders"]:
+                name = item["artifact_id"]
+                if Path(name).name != name or not name.endswith(".png"):
+                    raise ValueError("Invalid 3D checkpoint artifact.")
+                path = (prior / name).resolve(strict=True)
+                if path.parent != prior or file_hash(path) != item["sha256"]:
+                    raise ValueError("A retained 3D candidate artifact changed.")
+                rendered.append(store(name, path.read_bytes(), item["view_id"], item["kind"]))
+        else:
+            for ident in ('AXON','PLAN','FRONT','RIGHT'):
+                control()
+                camera=GENERIC_VIEWS[ident]
+                data=render_scene_png(scene,camera['right'],camera['up'],ident,hide_occluded_edges=preview_only)
+                rendered.append(store('3d-'+str(attempt+1)+'-'+ident+'.png',data,ident,'actual_3d_png'))
+            for ident, check in source_checks.items():
+                control()
+                camera = camera_bases[check['source_view_id']]
+                data = render_scene_png(source_scenes[ident], camera['right'], camera['up'], ident, hide_occluded_edges=True)
+                rendered.append(store(f'3d-{attempt+1}-source-{_sha(ident.encode())[:16]}.png', data, ident, 'actual_source_3d_png'))
         if preview_only:
             path = save(f'draft-model-{attempt+1}.json', candidate.model_dump())
             preview_model = {'file': path.name, 'sha256': _sha(path.read_bytes())}
             draft_assumptions = _draft_assumption_notes(candidate, scene, proposal, source, adoptions)
             pins[str(path)] = preview_model['sha256']
             pending_receipt()
-        digest=content_hash(candidate.model_dump());manifest=[{k:v for k,v in a.items() if k!='path'} for a in [*source_artifacts,*rendered]]
+        digest=content_hash(candidate.model_dump())
+        if resume_check and stored_check["model_sha256"] != digest:
+            raise ValueError("The rebuilt 3D candidate does not match its checkpoint.")
+        if budget and not resume_check:
+            record = {"run_token": output.parent.name, "proposal": proposal.model_dump(), "model_sha256": digest,
+                      "renders": [{k: v for k, v in item.items() if k != "path"} for item in rendered]}
+            write_json(budget.path.with_name(f"{scope_id}-{attempt + 1}.candidate.json"), record)
+            budget.mark_candidate(lease["lease_id"], content_hash(record))
+            lease = budget.snapshot()["latest_cycle"]
+        manifest=[{k:v for k,v in a.items() if k!='path'} for a in [*source_artifacts,*rendered]]
         bindings=ReviewBindings(project_id=project_id,run_id=run_id,source_set_sha256=content_hash({k:v[0] for k,v in source_pins.items()}),
             candidate_sha256=digest,artifacts_sha256=content_hash(manifest),profile_sha256=profile)
         requested=[a['view_id'] for a in rendered];emit('checking_3d',45+attempt*40)
@@ -632,9 +708,20 @@ def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,i
                 'alias_values_preserved_only':True,'geometry_reference_usage_and_fit_require_fresh_review':True}}),*original_content,*source_content,
             *[block for a in rendered for block in (_text({'ACTUAL_SAVED_3D_CAMERA':a['view_id'],'artifact_id':a['artifact_id'],'sha256':a['sha256']}),_image(Path(a['path']).read_bytes()))]]
         try:
-            report=call(ReviewReport,check_prompt,check_content,'check')
+            review_path = budget.path.with_name(f"{scope_id}-{attempt + 1}.review.json") if budget else None
+            already_reviewed = resume_check and lease["state"] == "reviewed"
+            if already_reviewed:
+                raw_report = read_json(review_path)
+                if (content_hash(raw_report) != lease["review"]["report_sha256"]
+                        or content_hash(manifest) != lease["review"]["artifacts_sha256"]):
+                    raise ValueError("The retained 3D review changed.")
+                report = ReviewReport.model_validate(raw_report)
+                expected_bindings = bindings.model_copy(update={"run_id": report.bindings.run_id})
+            else:
+                report=call(ReviewReport,check_prompt,check_content,'check')
+                expected_bindings = bindings
             if content_hash(candidate.model_dump())!=digest:raise ValueError('Derived3D candidate changed during fresh review')
-            accepted=validate_review(report,bindings,'3d',requested,list(RULES_3D),documents,
+            accepted=validate_review(report,expected_bindings,'3d',requested,list(RULES_3D),documents,
                 {a['artifact_id'] for a in [*source_artifacts,*rendered]},owners,params,
                 {ident:{a['artifact_id'] for a in rendered if a['view_id']==ident} for ident in requested})
             if accepted and (any(v.status!='PASS' for v in report.views) or any(r.status not in ('PASS','NOT_APPLICABLE') for r in report.criteria)
@@ -655,6 +742,12 @@ def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,i
             feedback=[{'kind':'3d_review_unavailable','message':'The saved draft is available. Its independent check could not be completed.'}]
             attempts.append({'attempt':attempt+1,'geometry_valid':True,'accepted':False,'issues':feedback})
             break
+        if budget and not already_reviewed:
+            write_json(review_path, report.model_dump())
+            budget.note_review(lease["lease_id"], candidate_sha256=lease["candidate_sha256"],
+                               artifacts_sha256=content_hash(manifest), report_sha256=content_hash(report.model_dump()),
+                               verdict=report.verdict, accepted=accepted)
+        stored_check = None
         reports.append(report.model_dump());attempts.append({'attempt':attempt+1,'geometry_valid':True,'accepted':accepted,
             'candidate_sha256':digest,'actual_render_ids':[a['artifact_id'] for a in rendered]})
         feedback=[{'kind':'fresh_3d_review','report':report.model_dump()}]
@@ -677,6 +770,8 @@ def generate_3d_from_2d(gateway,model,documents,output_dir,*,project_id,run_id,i
         receipt.update(accepted=False, can_apply=False, preview_only=True, preview_ready=bool(preview_model),
             preview_model=preview_model, project_id=project_id, run_id=run_id,
             status='draft_ready' if accepted else 'draft_needs_review', draft_assumptions=draft_assumptions)
+    if budget and accepted and reports[-1]["bindings"]["run_id"] != run_id:
+        receipt["reused_review_cycle_key"] = scope_id
     save('workflow-3d.json',receipt);emit('3d_ready' if accepted else '3d_needs_review',100)
     return {'model':result_model,'summary':proposal.summary if accepted else '3D needs review; saved2D remains unchanged.',
         'warnings':warnings,'usage':combined_usage(),'workflow_3d':receipt}

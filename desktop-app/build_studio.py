@@ -52,6 +52,7 @@ def main():
                "--exclude-module", "torch", "--exclude-module", "pytest",
                "--collect-data", "certifi", "--hidden-import", "uvicorn.logging",
                "--copy-metadata", "openpyxl", "--copy-metadata", "et_xmlfile",
+               "--copy-metadata", "openai-agents",
                "--hidden-import", "uvicorn.loops.asyncio", "--hidden-import", "uvicorn.protocols.http.h11_impl",
                "--hidden-import", "uvicorn.lifespan.on", "--hidden-import", "python_multipart",
                "--add-data", str(ui_dir) + ";ui-dist",

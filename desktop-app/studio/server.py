@@ -32,7 +32,7 @@ from .bom import build_bom, export_bom_xlsx, export_review_bom_xlsx
 from .paths import filesystem_path
 from .repository import INTERRUPTED_JOB, Conflict, JobInterrupted, JobPaused, NotFound, Repository, encode, is_empty_design, now
 
-VERSION = "0.8.29"
+VERSION = "1.0"
 APPLICATION = "vwc-personal-cabinet-studio"
 APP_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
 DRAWING_CHECKPOINT_LIMIT = 15 * 1024 * 1024
@@ -396,9 +396,15 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
 
     def require_conversion_budget(project, rebuild_attempt=None):
         from .autonomous_2d import _existing_scope
+        from .view_queue import ViewQueue
         try:
-            _, ledger = _existing_scope(conversion_ledger(project["id"], rebuild_attempt), project["id"], project["documents"])
-            if ledger and not ledger.snapshot()["can_start_drawing"] and not ledger.is_legacy_source_fallback():
+            frames, ledger = _existing_scope(conversion_ledger(project["id"], rebuild_attempt), project["id"], project["documents"])
+            if ledger and ViewQueue.directory(ledger.path).is_dir():
+                snapshot = ViewQueue(ledger, project["id"], project["documents"], frames, migrate=False).summary()
+                can_continue = snapshot["can_start_drawing"] or snapshot["can_resume_check"]
+            else:
+                can_continue = not ledger or ledger.snapshot()["can_start_drawing"] or ledger.is_legacy_source_fallback()
+            if not can_continue:
                 raise Conflict("This source conversion has no drawing cycles remaining or still needs its current check. Review the existing result; your saved project is unchanged. / 此次源图转换已无剩余绘图次数，或仍需完成当前检查。请查看现有结果，已保存项目保持不变。")
         except Conflict:
             raise
@@ -638,9 +644,17 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
             return "missing_checked_2d"
         return "ready"
 
+    def require_completed_2d_queue(project_id):
+        latest = repository.latest_job(project_id, grouped_2d=True)
+        if latest and (latest["status"] not in ("ready", "needs_review", "failed", "cancelled")
+                       or any(row["status"] not in ("ready", "needs_review", "failed")
+                              for row in latest["groups_2d"])):
+            raise Conflict("Finish processing the 2D drawing queue before starting 3D.")
+
     def validate_3d_input(item):
         """An explicit 3D action consumes saved, current 2D and owned PDF bytes."""
         from .generate_3d import bind_source_2d
+        require_completed_2d_queue(item["id"])
         if not has_original_3d_pdf(item):
             raise ValueError("Upload the original customer PDF before creating 3D.")
         check_owned_3d_sources(item)
@@ -1155,7 +1169,9 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
                     repository.directory(project_id) / "workflow-runs" / child_id.split(".", 1)[1] / "3d",
                     project_id=project_id, run_id=child_id, instruction=job["draft_3d_sequence_instruction"],
                     progress=report_group_progress, check_control=check_job_control, preview_only=True,
-                    source_correspondence=source.correspondence)
+                    source_correspondence=source.correspondence,
+                    cycle_root=repository.directory(project_id) / "3d-cycles",
+                    operation_scope=[job.get("draft_3d_operation_id", job_id), job["base_revision"], group_id, source.sha256])
                 receipt = result["workflow_3d"]
                 status = ("ready" if receipt.get("status") == "draft_ready" else "needs_review"
                           if receipt.get("preview_ready") else "failed")
@@ -1167,6 +1183,9 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
                 error = failure
                 child.update(status="failed", error=str(failure), error_category=failure.category,
                              usage=getattr(failure, "usage", {}))
+            except ValueError:
+                child.update(status="failed", error="The saved 3D candidate needs review.",
+                             error_category="invalid_output")
             publish_at_checkpoint(repository.finish_3d_sequence_group, job_id, child)
             row.update(status=child["status"], job_id=child_id)
             completed += 1
@@ -1332,7 +1351,12 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
                 result = generate_3d_from_2d(agent, source_model, draft_documents, run_output,
                     project_id=project_id, run_id=job_id, instruction=instruction,
                     selection=selection, screenshot=screenshot, screenshot_type=screenshot_type,
-                    progress=progress, check_control=check_job_control, **draft_options)
+                    progress=progress, check_control=check_job_control,
+                    cycle_root=repository.directory(project_id) / "3d-cycles",
+                    operation_scope=([job_id, job["base_revision"], job["draft_3d_group_id"],
+                                      job.get("draft_3d_donor_pin") or job["draft_3d_source_pin"]]
+                                     if draft_source else [job_id, job["base_revision"], job["kind"]]),
+                    **draft_options)
                 receipt_3d = result["workflow_3d"]
                 if draft_source:
                     status = "needs_review" if receipt_3d.get("preview_ready") else "failed"
@@ -1627,6 +1651,7 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
         if kind == "analyze" and not item["documents"]:
             raise ValueError("Import customer sources first / 请先导入客户原图")
         if kind in ("generate3d", "edit3d"):
+            require_completed_2d_queue(project_id)
             if len(instruction) > 8000:
                 raise ValueError("Keep the 3D instruction under 8,000 characters.")
             if item.get("pending_proposal") or item.get("active_job"):
@@ -1884,6 +1909,7 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
         if stopping.is_set():
             raise HTTPException(503, "The application is closing / 应用正在关闭")
         item = current(project_id, command.expected_revision)
+        require_completed_2d_queue(project_id)
         source_job = repository.latest_job(project_id, grouped_2d=True)
         if not autonomous_2d or not source_job or source_job["id"] != command.source_job_id:
             raise Conflict("The source groups have changed. Reopen the project before creating 3D.")
@@ -1904,6 +1930,7 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
         sequence = [{"group_id": row["id"], "label": source.label, "status": "queued"}
                     for row, source in zip(groups, sources)]
         instruction = command.instruction
+        resumed_operation_id = None
         if command.resume_job_id:
             previous = repository.latest_job(project_id)
             if (not previous or previous["id"] != command.resume_job_id
@@ -1918,6 +1945,7 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
             if all(row["status"] != "queued" for row in sequence):
                 raise Conflict("All groups in that 3D sequence already have a result.")
             instruction = previous["draft_3d_sequence_instruction"]
+            resumed_operation_id = previous.get("draft_3d_operation_id", previous["id"])
         elif len(groups) < 2:
             raise Conflict("Use the individual 3D action when only one drawing group is complete.")
 
@@ -1927,7 +1955,8 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
                "kind": "generate3d", "status": "queued", "phase": "queued", "progress": completed * 100 // len(sequence),
                "created_at": now(), "updated_at": now(), "draft_3d_source_job_id": source_job["id"],
                "draft_3d_sequence": sequence, "draft_3d_sequence_pins": pins,
-               "draft_3d_sequence_instruction": instruction, "draft_3d_resume_from": command.resume_job_id}
+               "draft_3d_sequence_instruction": instruction, "draft_3d_resume_from": command.resume_job_id,
+               "draft_3d_operation_id": resumed_operation_id or job_id}
         repository.start_job(project_id, job)
         background.add_task(run_job, job_id, "")
         return {"job_id": job_id}
@@ -1985,6 +2014,18 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
         require_ai()
         if not instruction.strip() or len(instruction) > 12000:
             raise ValueError("Enter an edit request under 12,000 characters / 请输入少于 12000 字符的修改要求")
+        from .ai import AIError
+        from .drawing_agents import drawing_manager
+        item = current(project_id, expected_revision)
+        is_3d = target == "3d" or (target == "auto" and bool(item["model"].get("source_2d_binding")))
+        kind = "edit3d" if is_3d else "edit2d" if target == "2d" and autonomous_2d else "edit"
+        manager = drawing_manager(gateway(), "3D" if is_3d else "2D",
+                                  repository.directory(project_id) / "workflow-runs" / "intake", project_id)
+        if manager is not None:
+            try:
+                await manager.approve(instruction)
+            except AIError as error:
+                raise HTTPException(503, str(error)) from None
         content = None
         media = "image/png"
         if screenshot:
@@ -2000,9 +2041,6 @@ def create_app(data_root: Path | None = None, gateway_factory: Callable | None =
                     image.verify()
             except Exception:
                 raise ValueError("Use a valid PNG or JPEG screenshot / 请使用有效的 PNG 或 JPEG 截图") from None
-        kind = "edit3d" if target == "3d" else "edit2d" if target == "2d" and autonomous_2d else "edit"
-        if target == "auto" and current(project_id, expected_revision)["model"].get("source_2d_binding"):
-            kind = "edit3d"
         return start_job(project_id, expected_revision, kind, instruction, background,
                          selection=selection, screenshot=content, screenshot_type=media)
 

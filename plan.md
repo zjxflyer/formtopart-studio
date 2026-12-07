@@ -1,6 +1,10 @@
 # FormToPart Studio product roadmap
 
-Product baseline: Studio 0.8.29 at commit `2468938` and Codex drawing skills Effective Version 7. See [status.md](status.md) for current evidence and open checks.
+Studio 1.0 builds on the December 1 snapshot and Codex drawing skills Effective Version 7. See [status.md](status.md) for current evidence and open checks.
+
+## 1.0 Agents SDK milestone
+
+The acceptance scenarios are ten source-ordered 2D outputs, ten manually started 3D work items, a passing first cycle, a held second cycle, and process interruption before and after a candidate is pinned. Verify that independent reports match the actual output bytes and that a read-only correspondence check can hold a group even when its individual views pass. Test allowed, unrelated, malicious, and unavailable intake responses using the existing change endpoint. Check the sample and saved revisions in an isolated Windows profile. Record each check and packaging evidence in [status.md](status.md).
 
 ## Objective
 

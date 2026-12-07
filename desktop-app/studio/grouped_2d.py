@@ -34,7 +34,7 @@ def source_evidence_record(*, project_id, job_id, group_id, label, source_set_sh
 
 def _read_plan(plan_path, project_id, documents):
     from .ai import AIError
-    from .drawing_group_discovery import DrawingGroup
+    from .drawing_group_discovery import DrawingGroup, MAX_DRAWING_GROUPS
 
     try:
         if plan_path.stat().st_size > 2 * 1024 * 1024:
@@ -48,7 +48,7 @@ def _read_plan(plan_path, project_id, documents):
             return None, {}
         parsed = [DrawingGroup.model_validate(value) for value in plan["groups"]]
         groups = {group.id: group for group in parsed}
-        if len(groups) != len(parsed) or not 1 <= len(groups) <= 4:
+        if len(groups) != len(parsed) or not 1 <= len(groups) <= MAX_DRAWING_GROUPS:
             return None, {}
     except (AIError, OSError, KeyError, TypeError, ValueError):
         return None, {}
@@ -102,6 +102,12 @@ def group_retry_options(plan_path, project_id, documents, job):
             ledger = _pinned_group_ledger(plan_path, project_id, documents, group, row)
             if not ledger:
                 continue
+            from .view_queue import ViewQueue
+            if ViewQueue.directory(ledger.path).is_dir():
+                snapshot = ViewQueue(ledger, project_id, documents, group.index.views, migrate=False).summary()
+                if snapshot["can_start_drawing"] or snapshot["can_resume_check"]:
+                    options[group.id] = (group, snapshot["cycles_remaining"])
+                continue
             snapshot = ledger.snapshot()
             if snapshot["can_start_drawing"] and not snapshot["can_start_3d"]:
                 options[group.id] = (group, snapshot["cycles_remaining"])
@@ -113,6 +119,9 @@ def group_retry_options(plan_path, project_id, documents, job):
 def _recovery_group(plan_path, project_id, documents, group, row, previous):
     ledger = _pinned_group_ledger(plan_path, project_id, documents, group, row)
     if not ledger:
+        return True, None, None
+    from .view_queue import ViewQueue
+    if ViewQueue.directory(ledger.path).is_dir():
         return True, None, None
     snapshot = ledger.snapshot()
     latest = snapshot["latest_cycle"]
@@ -239,6 +248,9 @@ def _draw_group(gateway, documents, folder, *, group, state, project_id, job_id,
         state.update(status="ready" if accepted else "needs_review", accepted=accepted,
                      view_ids=view_ids or state["view_ids"], cycle_count=receipt["cycle_count"],
                      failed_stage=receipt.get("failed_stage"), issues=receipt.get("issues", [])[:12])
+        if receipt.get("cycle_unit") == "view":
+            state["cycle_unit"] = "view"
+            state["view_result_run_id"] = job_id.split(".", 1)[1]
 
 
 def run_group_retry(gateway, documents, output, *, job, previous, plan_path, check_control, progress, publish):

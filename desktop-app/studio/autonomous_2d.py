@@ -715,9 +715,19 @@ def _contact_sheets(inventory,groups,output,prefix,control,source_images=None):
 
 
 def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instruction,current_model=None,
-                     progress=None,check_control=None,cycle_ledger_path=None,selection='',screenshot=None,screenshot_type='image/png',preserve_baseline=False,initial_index=None):
+                     progress=None,check_control=None,cycle_ledger_path=None,selection='',screenshot=None,screenshot_type='image/png',preserve_baseline=False,initial_index=None,individual_views=None):
     """No source-specific caller manifest, classification, correction or3D input."""
+    from .drawing_agents import drawing_manager, request_step
+    from .view_queue import ViewQueue, assemble_working_views, merge_view_reviews, read_json, run_pending_view_check, write_json
+
     output=Path(output_dir).resolve();output.mkdir(parents=True,exist_ok=True)
+    root_output = output
+    manager = drawing_manager(gateway, "2D", root_output, run_id)
+    individual_views = manager is not None if individual_views is None else individual_views
+    view_queue = None
+    view_results = []
+    correspondence_report = None
+    active_view = ""
     progress=monotonic_progress(progress);usage=[];issues=[];index=None;ledger=None;lease=None;request_count=0
     model=StudioModel.model_validate(current_model.model_dump() if hasattr(current_model,'model_dump') else current_model) if current_model else StudioModel(name='Original source2D',root=Part(id='SOURCE_ROOT',name='Original source',physical=False))
     model=model.model_copy(deep=True);model.requires_source_drawings=True;accepted=False;qualifications=[];stage='preflight';artifacts=[];reports=[]
@@ -765,7 +775,7 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
     def call(schema,name,content):
         nonlocal request_count,stage,source_extraction_attempts
         unchanged();stage=name
-        if request_count>=MAX_REQUESTS:raise _Hold('The 36-request limit for this 2D check has been reached.')
+        if name != 'correspondence' and request_count>=MAX_REQUESTS:raise _Hold('The 36-request limit for this 2D check has been reached.')
         request_count+=1
         if schema is EvidenceExtraction and name=='extract':source_extraction_attempts+=1
         save('request-state.json',{'phase':name,'request_count':request_count,'max_requests':MAX_REQUESTS})
@@ -775,7 +785,22 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
             if progress:
                 try:progress(display_phase,display_percent)
                 except Exception as error:control_error=error;raise
-        try:value,run=gateway._request(schema,BOUNDARY+prompts[name.split('_')[0]],content,progress=streaming_progress)
+        role = "check" if name in ("scope", "check", "correspondence") else "drawing"
+        prompt = BOUNDARY + prompts["check" if name == "correspondence" else name.split("_")[0]]
+        if individual_views and name == "check":
+            prompt += ("\nThis is a per-view check. For R09 compare the requested output with the original partner "
+                       "crops and shared facts supplied. A separate read-only check will compare all final outputs. "
+                       "Flag contradictions you see now. Future partner outputs are outside this turn.")
+        if name == "correspondence":
+            prompt = (BOUNDARY + "\nPerform only the final R09 cross-view check of the supplied exact 2D outputs. "
+                      "Compare every requested plan and elevation to original crops, shared dimensions and partner "
+                      "outputs. Report cross-view conflicts, missing evidence and dimension inconsistencies. "
+                      "Echo the supplied bindings, target 2d, all requested views and the R09 criterion. "
+                      "For each passing view cite its own original crop and actual saved output. "
+                      "Use PASS only when the correspondence is established. Never edit the drawings.")
+        try:
+            value,run=request_step(manager,role,active_view or "source set",
+                lease["number"] if lease and active_view else 0,name,gateway,schema,prompt,content,streaming_progress)
         except Exception as error:
             if getattr(error,'usage',None):usage.append({**error.usage,'kind':name,'failed':True})
             save('usage.json',usage);unchanged();raise
@@ -806,13 +831,13 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
         source_extraction_validation.append(record);save(f'extraction-validation-{source_extraction_attempts}.json',record)
         return feedback
     def result():
-        try:state=ledger.snapshot() if ledger else None
+        try:state=view_queue.summary() if view_queue else ledger.snapshot() if ledger else None
         except (ValueError,OSError):state={'cycles_used':2,'max_cycles':2,'status':'invalid_ledger_fail_closed','can_start_3d':False,'cycle_count_known':False}
         receipt={'schema':'vwc-autonomous2d/1','version':1,'accepted':accepted,'status':('PASS_WITH_LIMITS' if qualifications else 'PASS') if accepted else ('REVISE' if model.drawings else 'NOT_REVIEWED'),
             'cycle_count':state['cycles_used'] if state else 0,'max_cycles':2,'request_count':request_count,'max_requests':MAX_REQUESTS,
             'view_count':len(model.drawings),'issues':list(dict.fromkeys(issues)),'three_d_held':True,'noCodexruntime':True,
             'source_set_sha256':source_hash,'source_index':index.model_dump() if index else None,
-            'group_cycles':state,'artifacts':[{**item,'path':str(Path(item['path']).relative_to(output))} for item in artifacts],
+            'group_cycles':state,'artifacts':[{**item,'path':str((root_output / item['path']).relative_to(root_output))} for item in artifacts],
             'reports':reports,'limitations':qualifications,'failed_stage':None if accepted else stage,'can_apply':accepted,
             'source_scope_checks':scope_checks,'source_scope_frame_updates':scope_frame_updates,'required_source_coverage':required_coverage}
         receipt.update(amendment_mode='reference_only' if reference_only_baseline else 'title_only' if title_only_baseline else 'saved_style' if baseline_extraction is not None else 'source_creation',
@@ -834,6 +859,9 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
             check_finding_reference_retries=check_finding_reference_retries)
         receipt.update(latest_complete_output_cycle=last_complete_output['cycle'] if last_complete_output else None,
             recovered_complete_output_cycle=recovered_complete_cycle,incomplete_output_cycle=incomplete_output_cycle)
+        if view_queue is not None:
+            receipt.update(cycle_unit="view", view_results=view_results,
+                           assembled_correspondence=correspondence_report)
         save('workflow-receipt.json',receipt);save('candidate-model.json',model.model_dump())
         return {'model':model,'summary':('Customer-reference 2D candidate passed with review notes. Review the result before Apply.' if qualifications else 'Customer-reference 2D candidate passed the current checks. Review before Apply.') if accepted else 'Customer-reference 2D candidate needs review. 3D remains on hold.',
             'warnings':list(dict.fromkeys([*model.warnings,*issues])),'usage':{'runs':usage,'input_tokens':sum(r.get('input_tokens',0) for r in usage),
@@ -845,10 +873,19 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
         if len(instruction)>8000:raise _Hold('Keep the drawing instruction under8000 characters.')
         if screenshot and (len(screenshot)>12*1024*1024 or screenshot_type not in ('image/png','image/jpeg','image/webp')):raise _Hold('The annotated capture format/size is unsupported.')
         source_hash=_source_identity(documents);stored,ledger=_existing_scope(cycle_ledger_path,project_id,documents)
+        prepared = None
+        preparation_path = Path(cycle_ledger_path).with_suffix(".source.json")
+        if individual_views and preparation_path.is_file():
+            prepared = read_json(preparation_path)
+            prepared_digest = prepared.pop("sha256")
+            if (content_hash(prepared) != prepared_digest
+                    or prepared["source_set_sha256"] != source_hash
+                    or prepared["instruction_sha256"] != hashlib.sha256(instruction.encode()).hexdigest()):
+                raise _Hold("The shared source preparation no longer matches this 2D operation.")
         legacy_fallback=ledger if ledger and ledger.is_legacy_source_fallback() else None
         if legacy_fallback:
             stored,ledger=None,None
-        if ledger and not ledger.snapshot()['can_start_drawing']:raise DrawingCycleError('The complete 2D group has reached its two drawing cycles or is awaiting its current check. No new API request was sent.')
+        if ledger and not individual_views and not ledger.snapshot()['can_start_drawing']:raise DrawingCycleError('The complete 2D group has reached its two drawing cycles or is awaiting its current check. No new API request was sent.')
         if preserve_baseline:
             if current_model is None:raise _Hold('A styling amendment needs its complete saved 2D baseline.')
             index,baseline_extraction=_verified_baseline(model,documents)
@@ -867,8 +904,16 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
         for page in atlas:artifact_pins[page['image_path']]=page['image_sha256']
         atlas_content=[_text({'page_atlas':[{k:v for k,v in p.items() if k!='image_path'} for p in atlas]})]
         atlas_content += [block for p in atlas for block in (_text({'original_page':p['page'],'document_id':p['document_id']}),_image(Path(p['image_path']).read_bytes()))]
-        if stored:
-            index=SourceIndex(project_name=model.name,views=stored,warnings=[])
+        if prepared is not None:
+            index = SourceIndex.model_validate(prepared["extraction"]["source_index"])
+        elif stored:
+            if individual_views and initial_index is not None:
+                pinned = {view.id: view for view in stored}
+                def original_frame(view):
+                    return view.model_copy(update={"region": pinned[view.id].region})
+                index=SourceIndex(project_name=model.name,views=[original_frame(v) for v in initial_index.views],warnings=[])
+            elif not (individual_views and baseline_extraction is not None):
+                index=SourceIndex(project_name=model.name,views=stored,warnings=[])
             save('source-map-reuse.json',{'reason':'Persistent complete source-group identity reused; cycle history not reset.',
                 'group_key':ledger.group_key,'cycles_used':ledger.snapshot()['cycles_used']})
         elif baseline_extraction is None:
@@ -984,7 +1029,11 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
         save('verified-source-scope.json',{'source_set_sha256':source_hash,'source_index':index.model_dump(),
             'evidence_mode':'Original-PDF derivatives: qualified crop rasters and region-filtered native words; no fabricated/cropped PDF file.',
             'scoped_native_words':scoped_words})
-        if baseline_extraction is None:
+        if prepared is not None and baseline_extraction is None:
+            extraction = EvidenceExtraction.model_validate(prepared["extraction"])
+            evidence_model(extraction, documents)
+            source_extraction_accepted = True
+        elif baseline_extraction is None:
             previous_unaccepted_extraction=None;extraction_validation_feedback=[]
             for _ in range(MAX_SOURCE_EXTRACTION_ATTEMPTS):
                 before_attempts=source_extraction_attempts;candidate=None
@@ -1027,6 +1076,10 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
             for view in model.views:
                 source=by_id[view.id];view.document_id=source.document_id;view.page=source.page;view.region=list(source.region);view.label=source.label
         if extraction.source_index.model_dump()!=index.model_dump():raise _Hold('Source extraction changed the automatically mapped source scope.')
+        if individual_views and prepared is None and baseline_extraction is None:
+            prepared = {"source_set_sha256": source_hash, "instruction_sha256": hashlib.sha256(instruction.encode()).hexdigest(),
+                        "extraction": extraction.model_dump()}
+            write_json(preparation_path, {**prepared, "sha256": content_hash(prepared)})
         required_controls=required_reference_controls(extraction)
         if reference_only_baseline:
             prior_valid_reference_plan,prior_valid_reference_parameters=_saved_reference_guidance(model.drawings,required_controls)
@@ -1064,409 +1117,589 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
         from .automatic_native_groups import refine_catalog
         catalog_parts,catalogs=([],[]) if title_only_baseline or reference_only_baseline else _drawing_catalogs(inventory)
         protected={v['id']:[p['id'] for p in v['primitives'] if p['kind']=='text' or p.get('fill')=='white' or p.get('role') in ('dimension','opening','material','view_reference')] for v in inventory['views']}
-        owners=_owner_ids(model);params={p.id for p in model.parameters};last_review=[];held_ids=[]
-        previous_candidate_images={};prior_group_questions=[]
-        for cycle in range(2):
-            control();groups=[] if title_only_baseline or reference_only_baseline else [g for c in catalogs for g in c['groups']]
-            needed=(len(groups)+BATCH_GROUPS-1)//BATCH_GROUPS+(len(index.views)+1)//2+int(bool(required_controls) and not title_only_baseline)
-            if request_count+needed>MAX_REQUESTS:raise _Hold('Remaining bounded requests cannot complete another whole-group classification and fresh check.')
-            if legacy_fallback:
-                if not legacy_fallback.retire_legacy_source_fallback():
-                    raise _Hold('The saved drawing-cycle record changed. Reload the project before retrying.')
-                legacy_fallback=None
-                ledger=candidate_ledger
-            if not ledger.snapshot()['can_start_drawing']:raise _Hold('The complete2D group has reached its TWO-cycle limit; quality remains held.')
-            lease=ledger.reserve('create_2d' if ledger.snapshot()['cycles_used']==0 else 'repair_2d',{'run_id':run_id,'instruction_sha256':hashlib.sha256(instruction.encode()).hexdigest()})
-            save(f'cycle-{lease["number"]}-catalogs.json',catalogs)
-            decisions=[];held_ids=[]
-            for offset in range(0,len(groups),BATCH_GROUPS):
-                emit('classifying_source_groups',(40 if cycle==0 else 70)+int(13*offset/max(1,len(groups))))
-                selected=groups[offset:offset+BATCH_GROUPS];catalog={'source_sha256':catalogs[0]['source_sha256'],'groups':selected}
-                # Neutral metadata is validated separately per original source.
-                metadata=[]
-                for c in catalogs:
-                    own=[g for g in selected if g in c['groups']]
-                    if own:metadata.extend(neutral_group_metadata({**c,'groups':own})['groups'])
-                source_lookup={v['id']:{p['id']:p for p in v['primitives']} for v in inventory['views']}
-                group_lookup={g['group_id']:g for g in selected}
-                for item in metadata:
-                    group=group_lookup[item['group_id']];records=[source_lookup[group['view_id']][i] for i in group['native_ids']]
-                    item['kind_counts']=dict(Counter(p['kind'] for p in records))
-                    item['native_style_ids']=sorted({p.get('source_style_id','') for p in records})[:8]
-                    item['protected_native_count']=len(set(group['native_ids'])&set(protected[group['view_id']]))
-                    item['all_strokeless_white_fill']=all(p['kind']=='path' and p.get('fill')=='white' and not p.get('stroke') for p in records)
-                    item['paint_states']=list({json.dumps({key:p.get(key) for key in ('stroke','stroke_color','fill','fill_rgb','stroke_width','dash')},sort_keys=True):
-                        {key:p.get(key) for key in ('stroke','stroke_color','fill','fill_rgb','stroke_width','dash')} for p in records}.values())[:8]
-                    item['clip_depths']=sorted({len(p.get('clips',[])) for p in records})
-                    item['source_text_snippet']=' | '.join(p.get('text','') for p in records if p['kind']=='text')[:200]
-                    item['prior_group_questions']=[{'previous_group_id':question['group_id'],'reason':question['reason']}
-                        for question in prior_group_questions if question['view_id']==group['view_id'] and question['members'].intersection(group['native_ids'])]
-                    if baseline_extraction is not None:item['saved_baseline_retained_native_count']=sum(bool({p['id'],p['source_id'],*p.get('source_ids',[])}&baseline_members.get(group['view_id'],set())) for p in records)
-                sheets=_contact_sheets(inventory,selected,output,f'cycle{lease["number"]}-groups-{offset}',control,source_images=source_crops)
-                for path in sheets:artifact_pins[str(path)]=_sha(path)
-                response=call(AutonomousGroupSelection,'select',[_text({'instruction':instruction,'selection':selection,'requested_group_ids':[g['group_id'] for g in selected],
-                    'groups':metadata,'source_owner_hierarchy':[o.model_dump() for o in extraction.owners],
-                    'source_set_sha256':source_hash,'source_evidence_mode':'Verified original-source crop rasters and mechanical native group facts; no repeated full-PDF upload.',
-                    'original_scoped_native_words':[v for v in scoped_words if v['view_id'] in {g['view_id'] for g in selected}],
-                    'required_source_coverage':{key:value for key,value in required_coverage.items() if key in {g['view_id'] for g in selected}},
-                    'context_overlay_scope':'Diagnostic selected-native ink positions in red on original source context; not a cleaned output or semantic answer. Original unmodified SOURCE_VIEW crops remain authoritative.',
-                    'saved_baseline_style_amendment':baseline_extraction is not None,
-                    'prior_fresh_reviews':last_review,'cycle':lease['number'],'protected_policy':'All source text, source white masks and previously semantic dimension/opening/material marks are protected.'}),
-                    *[block for v in index.views if v.id in {g['view_id'] for g in selected} for block in
-                        (_text({'SOURCE_VIEW':v.id,'document_id':v.document_id,'page':v.page,'region':v.region}),_image(source_crops[v.id]))],
-                    *[block for ident,raw in previous_candidate_images.items() if ident in {g['view_id'] for g in selected} for block in
-                        (_text({'ACTUAL_PREVIOUS_CANDIDATE_VIEW':ident,'authority':'Actual saved-PDF raster from the preceding drawing cycle; compare with original source and consolidated fresh findings, never treat it as source truth.'}),_image(raw))],
-                    *[block for ident,image in baseline_images.items() if ident in {g['view_id'] for g in selected} for block in
-                        (_text({'SAVED_ACCEPTED_BASELINE_VIEW':ident,'authority':'Existing saved style/visibility baseline; original source observations are unchanged.'}),_image(image))],
-                    *capture,*[block for p in sheets for block in (_text({'isolated_group_contact_sheet':p.name}),_image(p.read_bytes()))]])
-                if len(response.groups)!=len(selected) or {g.group_id for g in response.groups}!={g['group_id'] for g in selected}:raise _Hold('Group classifier omitted,duplicated or added a requested group.')
-                if any(g.owner_id is not None and g.owner_id not in owners for g in response.groups):raise _Hold('Group classifier invented a semantic owner.')
-                if any(g.action=='retain' and g.role=='texture' for g in response.groups):raise _Hold('Retain cannot hide source ink through a texture role; omission must pass protected-ID validation.')
-                decisions.extend(response.groups)
-            save(f'cycle-{lease["number"]}-selections.json',[decision.model_dump() for decision in decisions])
-            plan=base.model_copy(deep=True)
-            for c in ([] if title_only_baseline or reference_only_baseline else catalogs):
-                ids={g['group_id'] for g in c['groups']};plain=[]
+        owners=_owner_ids(model);params={p.id for p in model.parameters}
+        locked_reference_plan = None
+        reference_templates = []
+        settled_views = {}
+        def draw_scope(scope_views, active_ledger, catalog_parts, catalogs):
+            nonlocal ledger, lease, legacy_fallback, reference_parameters, reference_audit, reference_feedback
+            nonlocal prior_valid_reference_plan, prior_valid_reference_parameters, prior_reference_proposal
+            nonlocal locked_reference_plan, last_complete_output, check_output_limit_retries
+            scope_ids = {view.id for view in scope_views}
+            scope_inventory = {**inventory, "views": [view for view in inventory["views"] if view["id"] in scope_ids]}
+            accepted = False
+            qualifications = []
+            issues = []
+            last_review = []
+            held_ids = []
+            previous_candidate_images = {}
+            prior_group_questions = []
+            for cycle in range(2 - active_ledger.snapshot()['cycles_used'] if individual_views else 2):
+                control();groups=[] if title_only_baseline or reference_only_baseline else [g for c in catalogs for g in c['groups']]
+                needed=(len(groups)+BATCH_GROUPS-1)//BATCH_GROUPS+(len(scope_views)+1)//2+int(bool(required_controls) and not title_only_baseline)
+                if request_count+needed>MAX_REQUESTS:raise _Hold('Remaining bounded requests cannot complete another whole-group classification and fresh check.')
+                if legacy_fallback:
+                    if not legacy_fallback.retire_legacy_source_fallback():
+                        raise _Hold('The saved drawing-cycle record changed. Reload the project before retrying.')
+                    legacy_fallback=None
+                    ledger=active_ledger=candidate_ledger
+                if not active_ledger.snapshot()['can_start_drawing']:raise _Hold('The complete2D group has reached its TWO-cycle limit; quality remains held.')
+                lease=active_ledger.reserve('create_2d' if active_ledger.snapshot()['cycles_used']==0 else 'repair_2d',{'run_id':run_id,'instruction_sha256':hashlib.sha256(instruction.encode()).hexdigest()})
+                save(f'cycle-{lease["number"]}-catalogs.json',catalogs)
+                decisions=[];held_ids=[]
+                for offset in range(0,len(groups),BATCH_GROUPS):
+                    emit('classifying_source_groups',(40 if cycle==0 else 70)+int(13*offset/max(1,len(groups))))
+                    selected=groups[offset:offset+BATCH_GROUPS];catalog={'source_sha256':catalogs[0]['source_sha256'],'groups':selected}
+                    # Neutral metadata is validated separately per original source.
+                    metadata=[]
+                    for c in catalogs:
+                        own=[g for g in selected if g in c['groups']]
+                        if own:metadata.extend(neutral_group_metadata({**c,'groups':own})['groups'])
+                    source_lookup={v['id']:{p['id']:p for p in v['primitives']} for v in inventory['views']}
+                    group_lookup={g['group_id']:g for g in selected}
+                    for item in metadata:
+                        group=group_lookup[item['group_id']];records=[source_lookup[group['view_id']][i] for i in group['native_ids']]
+                        item['kind_counts']=dict(Counter(p['kind'] for p in records))
+                        item['native_style_ids']=sorted({p.get('source_style_id','') for p in records})[:8]
+                        item['protected_native_count']=len(set(group['native_ids'])&set(protected[group['view_id']]))
+                        item['all_strokeless_white_fill']=all(p['kind']=='path' and p.get('fill')=='white' and not p.get('stroke') for p in records)
+                        item['paint_states']=list({json.dumps({key:p.get(key) for key in ('stroke','stroke_color','fill','fill_rgb','stroke_width','dash')},sort_keys=True):
+                            {key:p.get(key) for key in ('stroke','stroke_color','fill','fill_rgb','stroke_width','dash')} for p in records}.values())[:8]
+                        item['clip_depths']=sorted({len(p.get('clips',[])) for p in records})
+                        item['source_text_snippet']=' | '.join(p.get('text','') for p in records if p['kind']=='text')[:200]
+                        item['prior_group_questions']=[{'previous_group_id':question['group_id'],'reason':question['reason']}
+                            for question in prior_group_questions if question['view_id']==group['view_id'] and question['members'].intersection(group['native_ids'])]
+                        if baseline_extraction is not None:item['saved_baseline_retained_native_count']=sum(bool({p['id'],p['source_id'],*p.get('source_ids',[])}&baseline_members.get(group['view_id'],set())) for p in records)
+                    sheets=_contact_sheets(inventory,selected,output,f'cycle{lease["number"]}-groups-{offset}',control,source_images=source_crops)
+                    for path in sheets:artifact_pins[str(path)]=_sha(path)
+                    response=call(AutonomousGroupSelection,'select',[_text({'instruction':instruction,'selection':selection,'requested_group_ids':[g['group_id'] for g in selected],
+                        'groups':metadata,'source_owner_hierarchy':[o.model_dump() for o in extraction.owners],
+                        'source_set_sha256':source_hash,'source_evidence_mode':'Verified original-source crop rasters and mechanical native group facts; no repeated full-PDF upload.',
+                        'original_scoped_native_words':[v for v in scoped_words if v['view_id'] in {g['view_id'] for g in selected}],
+                        'required_source_coverage':{key:value for key,value in required_coverage.items() if key in {g['view_id'] for g in selected}},
+                        'context_overlay_scope':'Diagnostic selected-native ink positions in red on original source context; not a cleaned output or semantic answer. Original unmodified SOURCE_VIEW crops remain authoritative.',
+                        'saved_baseline_style_amendment':baseline_extraction is not None,
+                        'prior_fresh_reviews':last_review,'cycle':lease['number'],'protected_policy':'All source text, source white masks and previously semantic dimension/opening/material marks are protected.'}),
+                        *[block for v in index.views if v.id in {g['view_id'] for g in selected} for block in
+                            (_text({'SOURCE_VIEW':v.id,'document_id':v.document_id,'page':v.page,'region':v.region}),_image(source_crops[v.id]))],
+                        *[block for ident,raw in previous_candidate_images.items() if ident in {g['view_id'] for g in selected} for block in
+                            (_text({'ACTUAL_PREVIOUS_CANDIDATE_VIEW':ident,'authority':'Actual saved-PDF raster from the preceding drawing cycle; compare with original source and consolidated fresh findings, never treat it as source truth.'}),_image(raw))],
+                        *[block for ident,image in baseline_images.items() if ident in {g['view_id'] for g in selected} for block in
+                            (_text({'SAVED_ACCEPTED_BASELINE_VIEW':ident,'authority':'Existing saved style/visibility baseline; original source observations are unchanged.'}),_image(image))],
+                        *capture,*[block for p in sheets for block in (_text({'isolated_group_contact_sheet':p.name}),_image(p.read_bytes()))]])
+                    if len(response.groups)!=len(selected) or {g.group_id for g in response.groups}!={g['group_id'] for g in selected}:raise _Hold('Group classifier omitted,duplicated or added a requested group.')
+                    if any(g.owner_id is not None and g.owner_id not in owners for g in response.groups):raise _Hold('Group classifier invented a semantic owner.')
+                    if any(g.action=='retain' and g.role=='texture' for g in response.groups):raise _Hold('Retain cannot hide source ink through a texture role; omission must pass protected-ID validation.')
+                    decisions.extend(response.groups)
+                save(f'cycle-{lease["number"]}-selections.json',[decision.model_dump() for decision in decisions])
+                plan=base.model_copy(deep=True)
+                if individual_views:
+                    plan.views=[v for v in plan.views if v.view_id in scope_ids]
+                for c in ([] if title_only_baseline or reference_only_baseline else catalogs):
+                    ids={g['group_id'] for g in c['groups']};plain=[]
+                    for d in decisions:
+                        if d.group_id not in ids:continue
+                        raw=d.model_dump(exclude={'owner_id','role'})
+                        if d.action=='review' or d.category=='uncertain':
+                            held_ids.append(d.group_id);raw.update(action='retain',category='physical_boundary',reason='Conservative original-ink retention; unresolved classifier decision is disclosed to the fresh checker.')
+                        plain.append(raw)
+                    plan=apply_group_selection(inventory,plan,c,NativeGroupSelection.model_validate({'groups':plain}),protected)
+                by_group={g['group_id']:g for g in groups};by_plan={v.view_id:v for v in plan.views}
+                prior_group_questions=[{'group_id':d.group_id,'view_id':d.view_id,'reason':d.reason,'members':set(by_group[d.group_id]['native_ids'])}
+                    for d in decisions if d.action=='review' or d.category=='uncertain']
                 for d in decisions:
-                    if d.group_id not in ids:continue
-                    raw=d.model_dump(exclude={'owner_id','role'})
-                    if d.action=='review' or d.category=='uncertain':
-                        held_ids.append(d.group_id);raw.update(action='retain',category='physical_boundary',reason='Conservative original-ink retention; unresolved classifier decision is disclosed to the fresh checker.')
-                    plain.append(raw)
-                plan=apply_group_selection(inventory,plan,c,NativeGroupSelection.model_validate({'groups':plain}),protected)
-            by_group={g['group_id']:g for g in groups};by_plan={v.view_id:v for v in plan.views}
-            prior_group_questions=[{'group_id':d.group_id,'view_id':d.view_id,'reason':d.reason,'members':set(by_group[d.group_id]['native_ids'])}
-                for d in decisions if d.action=='review' or d.category=='uncertain']
-            for d in decisions:
-                if d.action!='omit' and d.role is None:
-                    # RETAIN is a visibility decision. A native filled surface
-                    # may have a neutral texture default; that default must not
-                    # silently hide ink the API expressly retained. Keep every
-                    # other original role, owner, RGB and path unchanged.
-                    visible_ids=[ident for ident in by_group[d.group_id]['native_ids']
-                        if source_lookup[d.view_id][ident].get('role')=='texture']
-                    for offset in range(0,len(visible_ids),1000):
-                        by_plan[d.view_id].rules.append(DrawingRule(primitive_ids=visible_ids[offset:offset+1000],role='geometry'))
-                if d.action=='retain' and d.category!='uncertain' and (d.owner_id is not None or d.role is not None):
-                    by_plan[d.view_id].rules.append(DrawingRule(primitive_ids=by_group[d.group_id]['native_ids'],owner_id=d.owner_id,role=d.role))
-            if title_only_baseline or reference_only_baseline:
-                drawings=[originals[v.id].model_copy(deep=True,update={'label':v.label}) for v in index.views]
-                if reference_only_baseline:
-                    for view in drawings:view.reference_annotations=[]
-                save(f'cycle-{lease["number"]}-'+('reference-amendment.json' if reference_only_baseline else 'title-amendment.json'),{'mode':'reference_only' if reference_only_baseline else 'title_only',
-                    'native_primitives_unchanged':all(v.primitives==originals[v.id].primitives for v in drawings),
-                    'original_view_ids':[v.id for v in drawings],'source_frames_unchanged':True,
-                    'old_reference_annotations_cleared_before_base_render':reference_only_baseline,
-                    'fresh_reference_resolution_required':reference_only_baseline,'fresh_actual_export_checks_required':True})
-            else:drawings=compile_drawings(inventory,plan)
-            fingerprint=semantic_fingerprint(model)
-            for view in drawings:
-                view.semantic_snapshot=fingerprint;view.review_status='pending';view.review_hash=None
-                view.annotation_margin=originals[view.id].annotation_margin if baseline_extraction is not None else 24.
-                view.review_notes=list(originals[view.id].review_notes) if title_only_baseline or reference_only_baseline else []
-            model.drawings=drawings
-            if len(drawings)!=len(index.views) or any(not any(_object_geometry(p) for p in v.primitives) for v in drawings):
-                raise _Hold('A required native view has no useful visible object geometry; it cannot be accepted as a blank sheet.')
-            save(f'cycle-{lease["number"]}-plan.json',plan.model_dump())
-            reference_failures=[];reference_parameters={};reference_audit={}
-            if title_only_baseline:
-                # Reusing an accepted annotation is a styling amendment, not a
-                # new estimate. Preserve the exact saved resolved records.
-                existing=[ref for view in drawings for ref in view.reference_annotations]
-                for ref in existing:
-                    reference_parameters[ref.control_id]=dict(value_mm=ref.value_mm,label=ref.label,method=ref.method,
-                        confidence=ref.confidence,owner_id=ref.owner_id,estimate_id=ref.estimate_id,
-                        provenance_digest=ref.provenance_digest)
-                complete=set(reference_parameters)=={item['control_id'] for item in required_controls}
-                reference_audit={'schema':'vwc-customer-reference-audit/1','mode':'exact_checked_baseline_annotations_preserved',
-                    'coverage_complete':complete,'required_control_ids':[item['control_id'] for item in required_controls],
-                    'resolved_control_ids':sorted(reference_parameters),'source_facts_preserved':True,
-                    'reference_plan_requested':False,'fresh_final_export_checks_required':True}
-                if not complete:reference_failures.append('Saved baseline does not contain every required original reference control.')
-            elif required_controls:
-                emit('resolving_customer_references',53 if cycle==0 else 83)
-                anchors=build_anchor_catalog(inventory,drawings,extraction=extraction);save(f'cycle-{lease["number"]}-reference-anchors.json',anchors)
-                compact_anchors={'schema':anchors['schema'],'digest':anchors['digest'],
-                    'selection_policy':anchors['selection_policy'],'views':[
-                        {**{key:view[key] for key in ('view_id','document_id','page','source_sha256','width','height','region','candidate_count','omitted_count')},
-                         **({'required_owner_pair_coverage':view['required_owner_pair_coverage']} if 'required_owner_pair_coverage' in view else {}),
-                         'target_anchor_eligibility':view['target_anchor_eligibility'],
-                         'anchors':[{key:anchor[key] for key in ('id','point','normalized_point','owner_ids','source_id','command_index')}
-                            for anchor in view['anchors']]} for view in anchors['views']]}
-                if 'required_control_context_sha256' in anchors:compact_anchors['required_control_context_sha256']=anchors['required_control_context_sha256']
-                base_rasters={};base_manifest=[]
+                    if d.action!='omit' and d.role is None:
+                        # RETAIN is a visibility decision. A native filled surface
+                        # may have a neutral texture default; that default must not
+                        # silently hide ink the API expressly retained. Keep every
+                        # other original role, owner, RGB and path unchanged.
+                        visible_ids=[ident for ident in by_group[d.group_id]['native_ids']
+                            if source_lookup[d.view_id][ident].get('role')=='texture']
+                        for offset in range(0,len(visible_ids),1000):
+                            by_plan[d.view_id].rules.append(DrawingRule(primitive_ids=visible_ids[offset:offset+1000],role='geometry'))
+                    if d.action=='retain' and d.category!='uncertain' and (d.owner_id is not None or d.role is not None):
+                        by_plan[d.view_id].rules.append(DrawingRule(primitive_ids=by_group[d.group_id]['native_ids'],owner_id=d.owner_id,role=d.role))
+                if title_only_baseline or reference_only_baseline:
+                    drawings=[originals[v.id].model_copy(deep=True,update={'label':v.label}) for v in scope_views]
+                    if reference_only_baseline:
+                        for view in drawings:view.reference_annotations=[]
+                    save(f'cycle-{lease["number"]}-'+('reference-amendment.json' if reference_only_baseline else 'title-amendment.json'),{'mode':'reference_only' if reference_only_baseline else 'title_only',
+                        'native_primitives_unchanged':all(v.primitives==originals[v.id].primitives for v in drawings),
+                        'original_view_ids':[v.id for v in drawings],'source_frames_unchanged':True,
+                        'old_reference_annotations_cleared_before_base_render':reference_only_baseline,
+                        'fresh_reference_resolution_required':reference_only_baseline,'fresh_actual_export_checks_required':True})
+                else:drawings=compile_drawings(scope_inventory,plan)
+                fingerprint=semantic_fingerprint(model)
                 for view in drawings:
-                    control();path=output/f'cycle-{lease["number"]}-reference-base-{_key(view.id)}.pdf'
-                    path.write_bytes(render_pdf(view));artifact_pins[str(path)]=_sha(path)
-                    raw=_saved_pdf_png(path);png=path.with_suffix('.png');png.write_bytes(raw);artifact_pins[str(png)]=_sha(png)
-                    base_rasters[view.id]=raw;base_manifest.append({'view_id':view.id,'pdf_sha256':_sha(path),
-                        'raster_sha256':_sha(png),'raster_reads_saved_pdf_bytes':True})
-                reference_images=[*crop_content,*capture,*[block for ident,raw in base_rasters.items() for block in
-                    (_text({'ACTUAL_BASE_CANDIDATE_VIEW':ident,'source':'Rasterized saved base candidate PDF before new reference annotations'}),_image(raw))]]
-                review_requests=(len(drawings)+1)//2
-                for attempt in range(2):
-                    try:
-                        proposal=call(ReferencePlan,'references',[_text({'instruction':instruction,'selection':selection,
-                        'cycle':lease['number'],'source_set_sha256':source_hash,'extracted_facts':extraction.model_dump(),
-                        'required_reference_controls':required_controls,'host_anchor_catalog':compact_anchors,
-                        'actual_base_render_manifest':base_manifest,'original_scoped_native_words':scoped_words,
-                        'prior_fresh_reviews':last_review,'prior_reference_validation':reference_feedback,
-                        'host_reference_correction':attempt==1,
-                        'prior_valid_reference_plan':prior_valid_reference_plan,
-                        'prior_valid_reference_parameters':prior_valid_reference_parameters,
-                        'prior_reference_proposal':prior_reference_proposal,
-                        'within_operation_reference_stability':'During this operation, preserve prior valid reference values and structural anchors unaffected by fresh reference-specific findings. Prior proposals are guidance only: every returned plan must fully host-resolve and receive fresh final checks. A later explicit user reference amendment remains authorized.',
-                        'authority':'Explicit user-authorized practical dimensional references only; never amend original parameters, owners, native geometry or printed observations.'}),*reference_images])
-                        prior_reference_proposal=proposal.model_dump()
-                        resolved=resolve_reference_plan(proposal,extraction=extraction,documents=documents,inventory=inventory,
-                            drawings=drawings,anchor_catalog=anchors)
-                        reference_parameters=resolved['reference_parameters'];reference_audit=resolved['audit']
-                        prior_valid_reference_plan=proposal.model_dump();prior_valid_reference_parameters=copy.deepcopy(reference_parameters)
-                        for view in drawings:view.reference_annotations=resolved['annotations_by_view'][view.id]
-                        reference_feedback=[]
-                        break
-                    except Exception as error:
-                        if error is control_error or 'cancel' in type(error).__name__.lower() or 'pause' in type(error).__name__.lower():raise
-                        if not isinstance(error,ValueError) and getattr(error,'category',None)!='invalid_output':raise
-                        message=str(error)[:1600] if isinstance(error,ValueError) and not hasattr(error,'errors') else 'Reference proposal did not satisfy the required typed coverage or arithmetic contract.'
-                        reference_feedback=copy.deepcopy(error.issues[:200]) if isinstance(error,ReferenceValidationError) and error.issues else [
-                            {'code':'invalid_customer_reference_plan','message':message,'required_control_ids':[item['control_id'] for item in required_controls]}]
-                        # Correct a completed proposal with concrete binding feedback
-                        # before consuming a full drawing cycle. Preserve budget for
-                        # fresh checks and another complete cycle if it fits now.
-                        remaining=MAX_REQUESTS-request_count-review_requests
-                        reserve_next_cycle=needed if cycle==0 and remaining>=needed else 0
-                        if attempt==0 and baseline_extraction is None and remaining>reserve_next_cycle and isinstance(error,ReferenceValidationError) and any(
-                                issue['phase']=='binding_anchors_evidence' for issue in error.issues):
-                            record={'cycle':lease['number'],'failed_request_count':request_count,
-                                'reserved_review_requests':review_requests,'reserved_next_cycle_requests':reserve_next_cycle,
-                                'validation_issues':reference_feedback}
-                            reference_corrections.append(record)
-                            save(f'cycle-{lease["number"]}-reference-correction.json',record)
+                    view.semantic_snapshot=fingerprint;view.review_status='pending';view.review_hash=None
+                    view.annotation_margin=originals[view.id].annotation_margin if baseline_extraction is not None else 24.
+                    view.review_notes=list(originals[view.id].review_notes) if title_only_baseline or reference_only_baseline else []
+                model.drawings=drawings
+                if len(drawings)!=len(scope_views) or any(not any(_object_geometry(p) for p in v.primitives) for v in drawings):
+                    raise _Hold('A required native view has no useful visible object geometry; it cannot be accepted as a blank sheet.')
+                save(f'cycle-{lease["number"]}-plan.json',plan.model_dump())
+                reference_failures=[];reference_parameters={};reference_audit={}
+                reference_drawings = drawings
+                if individual_views:
+                    current_drawings = {view.id: view for view in drawings}
+                    reference_drawings = [current_drawings.get(view.id, settled_views.get(view.id, view))
+                                          for view in reference_templates]
+                if title_only_baseline:
+                    # Reusing an accepted annotation is a styling amendment, not a
+                    # new estimate. Preserve the exact saved resolved records.
+                    existing=[ref for view in reference_drawings for ref in view.reference_annotations]
+                    for ref in existing:
+                        reference_parameters[ref.control_id]=dict(value_mm=ref.value_mm,label=ref.label,method=ref.method,
+                            confidence=ref.confidence,owner_id=ref.owner_id,estimate_id=ref.estimate_id,
+                            provenance_digest=ref.provenance_digest)
+                    complete=set(reference_parameters)=={item['control_id'] for item in required_controls}
+                    reference_audit={'schema':'vwc-customer-reference-audit/1','mode':'exact_checked_baseline_annotations_preserved',
+                        'coverage_complete':complete,'required_control_ids':[item['control_id'] for item in required_controls],
+                        'resolved_control_ids':sorted(reference_parameters),'source_facts_preserved':True,
+                        'reference_plan_requested':False,'fresh_final_export_checks_required':True}
+                    if not complete:reference_failures.append('Saved baseline does not contain every required original reference control.')
+                elif required_controls:
+                    emit('resolving_customer_references',53 if cycle==0 else 83)
+                    anchors=build_anchor_catalog(inventory,reference_drawings,extraction=extraction);save(f'cycle-{lease["number"]}-reference-anchors.json',anchors)
+                    compact_anchors={'schema':anchors['schema'],'digest':anchors['digest'],
+                        'selection_policy':anchors['selection_policy'],'views':[
+                            {**{key:view[key] for key in ('view_id','document_id','page','source_sha256','width','height','region','candidate_count','omitted_count')},
+                             **({'required_owner_pair_coverage':view['required_owner_pair_coverage']} if 'required_owner_pair_coverage' in view else {}),
+                             'target_anchor_eligibility':view['target_anchor_eligibility'],
+                             'anchors':[{key:anchor[key] for key in ('id','point','normalized_point','owner_ids','source_id','command_index')}
+                                for anchor in view['anchors']]} for view in anchors['views']]}
+                    if 'required_control_context_sha256' in anchors:compact_anchors['required_control_context_sha256']=anchors['required_control_context_sha256']
+                    base_rasters={};base_manifest=[]
+                    for view in drawings:
+                        control();path=output/f'cycle-{lease["number"]}-reference-base-{_key(view.id)}.pdf'
+                        path.write_bytes(render_pdf(view));artifact_pins[str(path)]=_sha(path)
+                        raw=_saved_pdf_png(path);png=path.with_suffix('.png');png.write_bytes(raw);artifact_pins[str(png)]=_sha(png)
+                        base_rasters[view.id]=raw;base_manifest.append({'view_id':view.id,'pdf_sha256':_sha(path),
+                            'raster_sha256':_sha(png),'raster_reads_saved_pdf_bytes':True})
+                    reference_images=[*crop_content,*capture,*[block for ident,raw in base_rasters.items() for block in
+                        (_text({'ACTUAL_BASE_CANDIDATE_VIEW':ident,'source':'Rasterized saved base candidate PDF before new reference annotations'}),_image(raw))]]
+                    review_requests=(len(drawings)+1)//2
+                    for attempt in range(2):
+                        try:
+                            proposal=ReferencePlan.model_validate(locked_reference_plan) if locked_reference_plan is not None else call(ReferencePlan,'references',[_text({'instruction':instruction,'selection':selection,
+                            'cycle':lease['number'],'source_set_sha256':source_hash,'extracted_facts':extraction.model_dump(),
+                            'required_reference_controls':required_controls,'host_anchor_catalog':compact_anchors,
+                            'actual_base_render_manifest':base_manifest,'original_scoped_native_words':scoped_words,
+                            'prior_fresh_reviews':last_review,'prior_reference_validation':reference_feedback,
+                            'host_reference_correction':attempt==1,
+                            'prior_valid_reference_plan':prior_valid_reference_plan,
+                            'prior_valid_reference_parameters':prior_valid_reference_parameters,
+                            'prior_reference_proposal':prior_reference_proposal,
+                            'within_operation_reference_stability':'During this operation, preserve prior valid reference values and structural anchors unaffected by fresh reference-specific findings. Prior proposals are guidance only: every returned plan must fully host-resolve and receive fresh final checks. A later explicit user reference amendment remains authorized.',
+                            'authority':'Explicit user-authorized practical dimensional references only; never amend original parameters, owners, native geometry or printed observations.'}),*reference_images])
+                            prior_reference_proposal=proposal.model_dump()
+                            resolved=resolve_reference_plan(proposal,extraction=extraction,documents=documents,inventory=inventory,
+                                drawings=reference_drawings,anchor_catalog=anchors)
+                            reference_parameters=resolved['reference_parameters'];reference_audit=resolved['audit']
+                            prior_valid_reference_plan=proposal.model_dump();prior_valid_reference_parameters=copy.deepcopy(reference_parameters)
+                            if individual_views:
+                                locked_reference_plan = prior_valid_reference_plan
+                            for view in drawings:view.reference_annotations=resolved['annotations_by_view'][view.id]
+                            reference_feedback=[]
+                            break
+                        except Exception as error:
+                            if error is control_error or 'cancel' in type(error).__name__.lower() or 'pause' in type(error).__name__.lower():raise
+                            if not isinstance(error,ValueError) and getattr(error,'category',None)!='invalid_output':raise
+                            message=str(error)[:1600] if isinstance(error,ValueError) and not hasattr(error,'errors') else 'Reference proposal did not satisfy the required typed coverage or arithmetic contract.'
+                            reference_feedback=copy.deepcopy(error.issues[:200]) if isinstance(error,ReferenceValidationError) and error.issues else [
+                                {'code':'invalid_customer_reference_plan','message':message,'required_control_ids':[item['control_id'] for item in required_controls]}]
+                            # Correct a completed proposal with concrete binding feedback
+                            # before consuming a full drawing cycle. Preserve budget for
+                            # fresh checks and another complete cycle if it fits now.
+                            remaining=MAX_REQUESTS-request_count-review_requests
+                            reserve_next_cycle=needed if cycle==0 and remaining>=needed else 0
+                            if attempt==0 and baseline_extraction is None and remaining>reserve_next_cycle and isinstance(error,ReferenceValidationError) and any(
+                                    issue['phase']=='binding_anchors_evidence' for issue in error.issues):
+                                record={'cycle':lease['number'],'failed_request_count':request_count,
+                                    'reserved_review_requests':review_requests,'reserved_next_cycle_requests':reserve_next_cycle,
+                                    'validation_issues':reference_feedback}
+                                reference_corrections.append(record)
+                                save(f'cycle-{lease["number"]}-reference-correction.json',record)
+                                continue
+                            reference_failures=['Customer reference validation failed: '+message]
+                            reference_audit={'schema':'vwc-customer-reference-audit/1','coverage_complete':False,
+                                'required_control_ids':[item['control_id'] for item in required_controls],'resolved_control_ids':[],
+                                'validation_issues':reference_feedback,'validation_issues_truncated':isinstance(error,ReferenceValidationError) and len(error.issues)>200,
+                                'source_facts_preserved':True}
+                            break
+                else:
+                    reference_audit={'schema':'vwc-customer-reference-audit/1','coverage_complete':True,
+                        'required_control_ids':[],'resolved_control_ids':[],'source_facts_preserved':True,
+                        'reference_plan_requested':False}
+                reference_history.append({'cycle':lease['number'],**reference_audit})
+                save(f'cycle-{lease["number"]}-reference-audit.json',reference_audit)
+                save(f'cycle-{lease["number"]}-reference-parameters.json',reference_parameters)
+                emit('rendering_source_drawings',54 if cycle==0 else 84)
+                rendered=[];format_proofs=[]
+                for view in drawings:
+                    control();pdf=output/f'cycle-{lease["number"]}-{_key(view.id)}.pdf';pdf.write_bytes(render_pdf(view))
+                    png=pdf.with_suffix('.png');png.write_bytes(_saved_pdf_png(pdf))
+                    svg=pdf.with_suffix('.svg');svg.write_text(render_svg(view),encoding='utf-8')
+                    for path in (pdf,png,svg):
+                        item={'artifact_id':path.name,'view_id':view.id,'path':str(path),'sha256':_sha(path)}
+                        rendered.append(item);artifacts.append(item);artifact_pins[str(path)]=item['sha256']
+                    format_proofs.append({'view_id':view.id,'pdf_raster_reads_saved_bytes':True,'pdf_sha256':_sha(pdf),'raster_sha256':_sha(png),
+                        'svg':_svg_proof(svg,view),'native_count':len(view.primitives),'source_region':view.region})
+                    format_proofs[-1].update(annotation_margin_points=view.annotation_margin,
+                        source_review_notes=view.review_notes,
+                        reference_graphics=reference_graphics(view),reference_annotation_count=len(view.reference_annotations),
+                        annotation_authority='Original printed dimensions and source geometry are unchanged. Separate complete blue customer-reference dimensions use pale yellow behind numeric values only. Source uncertainties and derivation details remain in the separate audit, with no TBC/debug panel on customer sheets.')
+                save(f'cycle-{lease["number"]}-working-result.json',{
+                    'schema':'formtopart-working-drawings/1','kind':'2d','cycle':lease['number'],'checked':False,
+                    'views':[{'view_id':view.id,'label':view.label} for view in drawings],
+                    'artifacts':[{**item,'path':Path(item['path']).name} for item in rendered
+                        if item['path'].endswith(('.pdf','.png'))]})
+                last_complete_output={'cycle':lease['number'],'model':model.model_copy(deep=True),
+                    'reference_parameters':copy.deepcopy(reference_parameters),'reference_audit':copy.deepcopy(reference_audit)}
+                previous_candidate_images={item['view_id']:Path(item['path']).read_bytes() for item in rendered if item['path'].endswith('.png')}
+                candidate_hash=content_hash({'inventory':inventory_identity(inventory),'plan':plan.model_dump(),'drawings':[drawing_hash(v) for v in drawings]})
+                local_quality=assess_drawings(drawings,expected_views=[v.id for v in scope_views])
+                local_failures=[issue for record in local_quality['views'] if record['status'] in ('incomplete','stale') for issue in record['issues']]+reference_failures
+                active_ledger.mark_candidate(lease['lease_id'],candidate_hash);candidate_before=content_hash(model.model_dump());last_review=[];passed=not local_failures
+                source_views={v.id:v for v in index.views};decision_reasons={d.group_id:d.reason for d in decisions}
+                held_group_context=[]
+                for ident in held_ids:
+                    group=by_group[ident];source=source_views[group['view_id']]
+                    held_group_context.append({'group_id':ident,'view_id':group['view_id'],
+                        'native_members_sha256':content_hash(sorted(group['native_ids'])),'native_count':len(group['native_ids']),
+                        'bbox':group['bbox'],'document_id':source.document_id,'page':source.page,'region':source.region,
+                        'classifier_reason':decision_reasons[ident],
+                        'actual_artifact_ids':[a['artifact_id'] for a in rendered if a['view_id']==group['view_id'] and a['artifact_id'].endswith(('.pdf','.png'))]})
+                resolved_held_ids=set();group_resolution_issues=[]
+                overview=_checker_overview(rendered);original_cross_view=_original_cross_view_evidence(extraction)
+                reference_review_evidence=_reference_review_evidence(drawings,reference_parameters,params)
+                save(f'cycle-{lease["number"]}-reference-review-evidence.json',reference_review_evidence)
+                for offset in range(0,len(drawings),2):
+                    requested=[v.id for v in drawings[offset:offset+2]];items=[a for a in rendered if a['view_id'] in requested]
+                    required_resolutions=[item for item in held_group_context if item['view_id'] in requested]
+                    manifest=[{k:v for k,v in a.items() if k!='path'} for a in items]
+                    full_manifest=[{k:v for k,v in a.items() if k!='path'} for a in rendered]
+                    bindings=ReviewBindings(project_id=project_id,run_id=run_id,source_set_sha256=source_hash,candidate_sha256=candidate_hash,
+                        artifacts_sha256=content_hash(full_manifest),profile_sha256=content_hash({'prompts':prompt_pins,'customer_review_policy':CUSTOMER_REVIEW_POLICY}))
+                    emit('checking_drawings',(56 if cycle==0 else 87)+int(10*offset/max(1,len(drawings))))
+                    scoped=_scoped_checker_evidence(extraction,drawings,requested,reference_parameters,reference_audit)
+                    detail_groups=[{**by_group[item['group_id']],'native_members_sha256':item['native_members_sha256']} for item in required_resolutions]
+                    detail=build_held_group_inspections(groups=detail_groups,inventory=inventory,
+                        drawings=[view for view in drawings if view.id in requested],documents=documents,rendered=items,
+                        output_dir=output,prefix=f'cycle-{lease["number"]}-check-held-{offset//2}',check_control=control)
+                    artifact_pins[str(detail['manifest_path'])]=_sha(detail['manifest_path'])
+                    for path in detail['images']:artifact_pins[str(path)]=_sha(path)
+                    content=[_text({'instruction':instruction,'selection':selection,'bindings':bindings.model_dump(),'requested_view_ids':requested,
+                        'allowed_finding_owner_ids':sorted(owners),'allowed_finding_parameter_ids':sorted(params),
+                        'required_rule_ids':list(RULES),'rule_catalog':RULES,'all_required_source_views':{
+                            'project_name':index.project_name,'views':[{key:value for key,value in view.model_dump().items() if key not in ('correspondence_notes',)} for view in index.views],
+                            'scope':'Complete source identity/correspondence summary; detailed review is requested-view only.'},
+                        'extracted_facts':scoped['extracted_facts'],'artifacts':manifest,
+                        'original_cross_view_evidence':original_cross_view,
+                        'full_group_correspondence':scoped['full_group_correspondence'],
+                        'cross_view_context_artifacts':[{'view_id':view.id,'artifact_ids':[item['artifact_id'] for item in rendered if item['view_id']==view.id]} for view in drawings],
+                        'current_cross_view_raster_scope':'Every other current saved-PDF PNG is attached at its full saved resolution for R09; requested-view review scope and detailed reference proofs remain unchanged.',
+                        'original_scoped_native_words':[v for v in scoped_words if v['view_id'] in requested],
+                        'host_format_proof':[p for p in format_proofs if p['view_id'] in requested],
+                        'host_source_proof':{'source_set_sha256':source_hash,'inventory_sha256':inventory_identity(inventory),'source_mode':'Verified original-PDF crop rasters and native source records; full original file inspected at mapping, no fabricated/cropped PDF viewport',
+                            'all_native_ids_covered_once':True,'protected_ids':{key:len(value) for key,value in protected.items()},
+                            'required_source_coverage':{key:value for key,value in required_coverage.items() if key in requested}},
+                        'local_completeness_issues':[issue for record in local_quality['views'] if record['id'] in requested and record['status'] in ('incomplete','stale') for issue in record['issues']],
+                        'conservatively_retained_groups':[item['group_id'] for item in required_resolutions],
+                        'required_group_resolutions':required_resolutions,
+                        'held_group_inspection':{key:value for key,value in detail.items() if key not in ('images','manifest_path')},
+                        'group_resolution_authority':'Fresh exact-membership checker dispositions clear transient classifier questions only. They never waive core/cosmetic defects, texture instructions, normal review findings/verdicts, pending issues or customer-reference validation.',
+                        'customer_review_policy':dict(CUSTOMER_REVIEW_POLICY),
+                        'customer_reference_proof':{'acceptance_scope':'customer_reference_2d',
+                            'reference_evidence_parameter_ids':reference_review_evidence,
+                            'coverage_complete':bool(reference_audit.get('coverage_complete')),
+                            'required_control_ids':[item['control_id'] for item in required_controls],
+                            'resolved_control_ids':sorted(reference_parameters),
+                            'requested_reference_control_ids':scoped['requested_reference_control_ids'],
+                            'requested_view_annotations':{view.id:[ref.model_dump() for ref in view.reference_annotations]
+                                for view in drawings if view.id in requested},
+                            'reference_parameters':scoped['reference_parameters'],'host_audit':scoped['host_audit'],
+                            'dependency_reference_values':scoped['dependency_reference_values'],
+                            'validation_issues':scoped['host_audit']['validation_issues'],
+                            'scope':'Global coverage counts/IDs are background only; detailed numerical/endpoint review is restricted to requested_reference_control_ids and requested views.',
+                            'source_parameters_owners_native_paths_unchanged':True,'source_approval':False,
+                            'fabrication_approval':False}}),
+                        *[block for source in index.views for block in
+                            (_text({'SOURCE_VIEW':source.id,'document_id':source.document_id,'page':source.page,'region':source.region,
+                                'review_scope':'requested_view' if source.id in requested else 'cross_view_source_context'}),_image(source_crops[source.id]))],*capture,
+                        *[block for ident,image in baseline_images.items() if ident in requested for block in (_text({'SAVED_ACCEPTED_BASELINE_VIEW':ident}),_image(image))],
+                        *[block for path in detail['images'] for block in (_text({'HELD_GROUP_DETAIL':path.name,'diagnostic_only':True,'authority':'Source/current native-PDF ROI and exact-member diagnostics; no semantic answer. Cite the current saved candidate PDF/PNG for final-artifact findings.'}),_image(path.read_bytes()))]]
+                    if overview is not None:content.extend([_text({'COMPLETE_GROUP_OVERVIEW':'Low-resolution correspondence overview only; detailed other-view reference checks belong to their own requested batch.'}),_image(overview)])
+                    for a in items:
+                        if a['path'].endswith('.png'):content += [_text({'ACTUAL_SAVED_PDF_RASTER':a['artifact_id'],'view_id':a['view_id']}),_image(Path(a['path']).read_bytes())]
+                        elif a['view_id'] in requested and a['path'].endswith('.pdf'):
+                            content.append({'type':'input_file','filename':a['artifact_id'],'file_data':'data:application/pdf;base64,'+base64.b64encode(Path(a['path']).read_bytes()).decode()})
+                    for a in rendered:
+                        if a['view_id'] not in requested and a['path'].endswith('.png'):
+                            content += [_text({'CROSS_VIEW_ACTUAL_SAVED_PDF_RASTER':a['artifact_id'],
+                                'view_id':a['view_id'],'sha256':a['sha256'],
+                                'scope':'Full-resolution current candidate evidence for R09; not an additional requested-view report.'}),
+                                _image(Path(a['path']).read_bytes())]
+                    request_content=content
+                    if view_queue is not None:
+                        view_queue.pin_check(active_view, lease, {
+                            "drawing": drawings[0].model_dump(), "bindings": bindings.model_dump(),
+                            "content": request_content, "artifacts": rendered, "owners": sorted(owners),
+                            "parameters": sorted(params), "required_resolutions": required_resolutions,
+                            "reference_ids": sorted(reference_parameters), "reference_evidence": reference_review_evidence,
+                            "allow_references": bool(reference_parameters) and not reference_failures
+                                and bool(reference_audit.get("coverage_complete")),
+                            "local_failures": local_failures, "reference_plan": locked_reference_plan,
+                        })
+                    remaining=(len(drawings)-offset-1)//2
+                    while True:
+                        try:
+                            report=call(ReviewReport,'check',request_content)
+                        except AIError as error:
+                            eligible=(error.category=='incomplete' and error.completed_output_limit is True
+                                and check_output_limit_retries<MAX_CHECK_OUTPUT_LIMIT_RETRIES and request_count+1+remaining<=MAX_REQUESTS)
+                            if not eligible:raise
+                            unchanged();check_output_limit_retries+=1
+                            record={'retry':check_output_limit_retries,'reason':'completed_max_output_tokens',
+                                'cycle':lease['number'],'requested_view_ids':requested,'candidate_sha256':candidate_hash,
+                                'artifacts_sha256':bindings.artifacts_sha256,'source_set_sha256':source_hash,
+                                'failed_request_count':request_count,'remaining_ordinary_checks_reserved':remaining,
+                                'partial_answer_reused':False,'new_drawing_cycle':False,'max_requests':MAX_REQUESTS}
+                            check_output_limit_retry_records.append(record)
+                            save(f'cycle-{lease["number"]}-check-output-limit-retry-{check_output_limit_retries}.json',record)
                             continue
-                        reference_failures=['Customer reference validation failed: '+message]
-                        reference_audit={'schema':'vwc-customer-reference-audit/1','coverage_complete':False,
-                            'required_control_ids':[item['control_id'] for item in required_controls],'resolved_control_ids':[],
-                            'validation_issues':reference_feedback,'validation_issues_truncated':isinstance(error,ReferenceValidationError) and len(error.issues)>200,
-                            'source_facts_preserved':True}
+                        if content_hash(model.model_dump())!=candidate_before:raise _Hold('Candidate content changed during the fresh checker request.')
+                        try:
+                            okay=validate_review(report,bindings,'2d',requested,list(RULES),documents,{a['artifact_id'] for a in rendered},owners,params,
+                                {v:{a['artifact_id'] for a in items if a['view_id']==v} for v in requested},
+                                allow_customer_references=bool(reference_parameters) and not reference_failures
+                                    and bool(reference_audit.get('coverage_complete')),
+                                reference_control_ids=set(reference_parameters),reference_evidence_parameter_ids=reference_review_evidence,
+                                practical_customer_review=True)
+                        except ReviewFindingReferenceError as error:
+                            spare=MAX_REQUESTS-request_count-remaining
+                            next_cycle=needed if cycle==0 and spare>=needed else 0
+                            if len(check_finding_reference_retries)>=MAX_CHECK_FINDING_REFERENCE_RETRIES or spare<=next_cycle:
+                                raise
+                            record={'cycle':lease['number'],'failed_request_count':request_count,
+                                'requested_view_ids':requested,'bindings':bindings.model_dump(),
+                                'remaining_ordinary_checks_reserved':remaining,'next_cycle_requests_reserved':next_cycle,
+                                'invalid_finding_references':error.issues,'new_drawing_cycle':False,'invalid_report_accepted':False}
+                            check_finding_reference_retries.append(record)
+                            save(f'cycle-{lease["number"]}-check-finding-reference-retry.json',record)
+                            retry_context=json.loads(content[0]['text'])
+                            retry_context['host_review_reference_feedback']=error.issues
+                            request_content=[_text(retry_context),*content[1:]]
+                            continue
                         break
-            else:
-                reference_audit={'schema':'vwc-customer-reference-audit/1','coverage_complete':True,
-                    'required_control_ids':[],'resolved_control_ids':[],'source_facts_preserved':True,
-                    'reference_plan_requested':False}
-            reference_history.append({'cycle':lease['number'],**reference_audit})
-            save(f'cycle-{lease["number"]}-reference-audit.json',reference_audit)
-            save(f'cycle-{lease["number"]}-reference-parameters.json',reference_parameters)
-            emit('rendering_source_drawings',54 if cycle==0 else 84)
-            rendered=[];format_proofs=[]
-            for view in drawings:
-                control();pdf=output/f'cycle-{lease["number"]}-{_key(view.id)}.pdf';pdf.write_bytes(render_pdf(view))
-                png=pdf.with_suffix('.png');png.write_bytes(_saved_pdf_png(pdf))
-                svg=pdf.with_suffix('.svg');svg.write_text(render_svg(view),encoding='utf-8')
-                for path in (pdf,png,svg):
-                    item={'artifact_id':path.name,'view_id':view.id,'path':str(path),'sha256':_sha(path)}
-                    rendered.append(item);artifacts.append(item);artifact_pins[str(path)]=item['sha256']
-                format_proofs.append({'view_id':view.id,'pdf_raster_reads_saved_bytes':True,'pdf_sha256':_sha(pdf),'raster_sha256':_sha(png),
-                    'svg':_svg_proof(svg,view),'native_count':len(view.primitives),'source_region':view.region})
-                format_proofs[-1].update(annotation_margin_points=view.annotation_margin,
-                    source_review_notes=view.review_notes,
-                    reference_graphics=reference_graphics(view),reference_annotation_count=len(view.reference_annotations),
-                    annotation_authority='Original printed dimensions and source geometry are unchanged. Separate complete blue customer-reference dimensions use pale yellow behind numeric values only. Source uncertainties and derivation details remain in the separate audit, with no TBC/debug panel on customer sheets.')
-            save(f'cycle-{lease["number"]}-working-result.json',{
-                'schema':'formtopart-working-drawings/1','kind':'2d','cycle':lease['number'],'checked':False,
-                'views':[{'view_id':view.id,'label':view.label} for view in drawings],
-                'artifacts':[{**item,'path':Path(item['path']).name} for item in rendered
-                    if item['path'].endswith(('.pdf','.png'))]})
-            last_complete_output={'cycle':lease['number'],'model':model.model_copy(deep=True),
-                'reference_parameters':copy.deepcopy(reference_parameters),'reference_audit':copy.deepcopy(reference_audit)}
-            previous_candidate_images={item['view_id']:Path(item['path']).read_bytes() for item in rendered if item['path'].endswith('.png')}
-            candidate_hash=content_hash({'inventory':inventory_identity(inventory),'plan':plan.model_dump(),'drawings':[drawing_hash(v) for v in drawings]})
-            local_quality=assess_drawings(drawings,expected_views=[v.id for v in index.views])
-            local_failures=[issue for record in local_quality['views'] if record['status'] in ('incomplete','stale') for issue in record['issues']]+reference_failures
-            ledger.mark_candidate(lease['lease_id'],candidate_hash);candidate_before=content_hash(model.model_dump());last_review=[];passed=not local_failures
-            source_views={v.id:v for v in index.views};decision_reasons={d.group_id:d.reason for d in decisions}
-            held_group_context=[]
-            for ident in held_ids:
-                group=by_group[ident];source=source_views[group['view_id']]
-                held_group_context.append({'group_id':ident,'view_id':group['view_id'],
-                    'native_members_sha256':content_hash(sorted(group['native_ids'])),'native_count':len(group['native_ids']),
-                    'bbox':group['bbox'],'document_id':source.document_id,'page':source.page,'region':source.region,
-                    'classifier_reason':decision_reasons[ident],
-                    'actual_artifact_ids':[a['artifact_id'] for a in rendered if a['view_id']==group['view_id'] and a['artifact_id'].endswith(('.pdf','.png'))]})
-            resolved_held_ids=set();group_resolution_issues=[]
-            overview=_checker_overview(rendered);original_cross_view=_original_cross_view_evidence(extraction)
-            reference_review_evidence=_reference_review_evidence(drawings,reference_parameters,params)
-            save(f'cycle-{lease["number"]}-reference-review-evidence.json',reference_review_evidence)
-            for offset in range(0,len(drawings),2):
-                requested=[v.id for v in drawings[offset:offset+2]];items=[a for a in rendered if a['view_id'] in requested]
-                required_resolutions=[item for item in held_group_context if item['view_id'] in requested]
-                manifest=[{k:v for k,v in a.items() if k!='path'} for a in items]
-                full_manifest=[{k:v for k,v in a.items() if k!='path'} for a in rendered]
-                bindings=ReviewBindings(project_id=project_id,run_id=run_id,source_set_sha256=source_hash,candidate_sha256=candidate_hash,
-                    artifacts_sha256=content_hash(full_manifest),profile_sha256=content_hash({'prompts':prompt_pins,'customer_review_policy':CUSTOMER_REVIEW_POLICY}))
-                emit('checking_drawings',(56 if cycle==0 else 87)+int(10*offset/max(1,len(drawings))))
-                scoped=_scoped_checker_evidence(extraction,drawings,requested,reference_parameters,reference_audit)
-                detail_groups=[{**by_group[item['group_id']],'native_members_sha256':item['native_members_sha256']} for item in required_resolutions]
-                detail=build_held_group_inspections(groups=detail_groups,inventory=inventory,
-                    drawings=[view for view in drawings if view.id in requested],documents=documents,rendered=items,
-                    output_dir=output,prefix=f'cycle-{lease["number"]}-check-held-{offset//2}',check_control=control)
-                artifact_pins[str(detail['manifest_path'])]=_sha(detail['manifest_path'])
-                for path in detail['images']:artifact_pins[str(path)]=_sha(path)
-                content=[_text({'instruction':instruction,'selection':selection,'bindings':bindings.model_dump(),'requested_view_ids':requested,
-                    'allowed_finding_owner_ids':sorted(owners),'allowed_finding_parameter_ids':sorted(params),
-                    'required_rule_ids':list(RULES),'rule_catalog':RULES,'all_required_source_views':{
-                        'project_name':index.project_name,'views':[{key:value for key,value in view.model_dump().items() if key not in ('correspondence_notes',)} for view in index.views],
-                        'scope':'Complete source identity/correspondence summary; detailed review is requested-view only.'},
-                    'extracted_facts':scoped['extracted_facts'],'artifacts':manifest,
-                    'original_cross_view_evidence':original_cross_view,
-                    'full_group_correspondence':scoped['full_group_correspondence'],
-                    'cross_view_context_artifacts':[{'view_id':view.id,'artifact_ids':[item['artifact_id'] for item in rendered if item['view_id']==view.id]} for view in drawings],
-                    'current_cross_view_raster_scope':'Every other current saved-PDF PNG is attached at its full saved resolution for R09; requested-view review scope and detailed reference proofs remain unchanged.',
-                    'original_scoped_native_words':[v for v in scoped_words if v['view_id'] in requested],
-                    'host_format_proof':[p for p in format_proofs if p['view_id'] in requested],
-                    'host_source_proof':{'source_set_sha256':source_hash,'inventory_sha256':inventory_identity(inventory),'source_mode':'Verified original-PDF crop rasters and native source records; full original file inspected at mapping, no fabricated/cropped PDF viewport',
-                        'all_native_ids_covered_once':True,'protected_ids':{key:len(value) for key,value in protected.items()},
-                        'required_source_coverage':{key:value for key,value in required_coverage.items() if key in requested}},
-                    'local_completeness_issues':[issue for record in local_quality['views'] if record['id'] in requested and record['status'] in ('incomplete','stale') for issue in record['issues']],
-                    'conservatively_retained_groups':[item['group_id'] for item in required_resolutions],
-                    'required_group_resolutions':required_resolutions,
-                    'held_group_inspection':{key:value for key,value in detail.items() if key not in ('images','manifest_path')},
-                    'group_resolution_authority':'Fresh exact-membership checker dispositions clear transient classifier questions only. They never waive core/cosmetic defects, texture instructions, normal review findings/verdicts, pending issues or customer-reference validation.',
-                    'customer_review_policy':dict(CUSTOMER_REVIEW_POLICY),
-                    'customer_reference_proof':{'acceptance_scope':'customer_reference_2d',
-                        'reference_evidence_parameter_ids':reference_review_evidence,
-                        'coverage_complete':bool(reference_audit.get('coverage_complete')),
-                        'required_control_ids':[item['control_id'] for item in required_controls],
-                        'resolved_control_ids':sorted(reference_parameters),
-                        'requested_reference_control_ids':scoped['requested_reference_control_ids'],
-                        'requested_view_annotations':{view.id:[ref.model_dump() for ref in view.reference_annotations]
-                            for view in drawings if view.id in requested},
-                        'reference_parameters':scoped['reference_parameters'],'host_audit':scoped['host_audit'],
-                        'dependency_reference_values':scoped['dependency_reference_values'],
-                        'validation_issues':scoped['host_audit']['validation_issues'],
-                        'scope':'Global coverage counts/IDs are background only; detailed numerical/endpoint review is restricted to requested_reference_control_ids and requested views.',
-                        'source_parameters_owners_native_paths_unchanged':True,'source_approval':False,
-                        'fabrication_approval':False}}),
-                    *[block for source in index.views for block in
-                        (_text({'SOURCE_VIEW':source.id,'document_id':source.document_id,'page':source.page,'region':source.region,
-                            'review_scope':'requested_view' if source.id in requested else 'cross_view_source_context'}),_image(source_crops[source.id]))],*capture,
-                    *[block for ident,image in baseline_images.items() if ident in requested for block in (_text({'SAVED_ACCEPTED_BASELINE_VIEW':ident}),_image(image))],
-                    *[block for path in detail['images'] for block in (_text({'HELD_GROUP_DETAIL':path.name,'diagnostic_only':True,'authority':'Source/current native-PDF ROI and exact-member diagnostics; no semantic answer. Cite the current saved candidate PDF/PNG for final-artifact findings.'}),_image(path.read_bytes()))]]
-                if overview is not None:content.extend([_text({'COMPLETE_GROUP_OVERVIEW':'Low-resolution correspondence overview only; detailed other-view reference checks belong to their own requested batch.'}),_image(overview)])
-                for a in items:
-                    if a['path'].endswith('.png'):content += [_text({'ACTUAL_SAVED_PDF_RASTER':a['artifact_id'],'view_id':a['view_id']}),_image(Path(a['path']).read_bytes())]
-                    elif a['view_id'] in requested and a['path'].endswith('.pdf'):
-                        content.append({'type':'input_file','filename':a['artifact_id'],'file_data':'data:application/pdf;base64,'+base64.b64encode(Path(a['path']).read_bytes()).decode()})
-                for a in rendered:
-                    if a['view_id'] not in requested and a['path'].endswith('.png'):
-                        content += [_text({'CROSS_VIEW_ACTUAL_SAVED_PDF_RASTER':a['artifact_id'],
-                            'view_id':a['view_id'],'sha256':a['sha256'],
-                            'scope':'Full-resolution current candidate evidence for R09; not an additional requested-view report.'}),
-                            _image(Path(a['path']).read_bytes())]
-                request_content=content
-                remaining=(len(drawings)-offset-1)//2
-                while True:
-                    try:
-                        report=call(ReviewReport,'check',request_content)
-                    except AIError as error:
-                        eligible=(error.category=='incomplete' and error.completed_output_limit is True
-                            and check_output_limit_retries<MAX_CHECK_OUTPUT_LIMIT_RETRIES and request_count+1+remaining<=MAX_REQUESTS)
-                        if not eligible:raise
-                        unchanged();check_output_limit_retries+=1
-                        record={'retry':check_output_limit_retries,'reason':'completed_max_output_tokens',
-                            'cycle':lease['number'],'requested_view_ids':requested,'candidate_sha256':candidate_hash,
-                            'artifacts_sha256':bindings.artifacts_sha256,'source_set_sha256':source_hash,
-                            'failed_request_count':request_count,'remaining_ordinary_checks_reserved':remaining,
-                            'partial_answer_reused':False,'new_drawing_cycle':False,'max_requests':MAX_REQUESTS}
-                        check_output_limit_retry_records.append(record)
-                        save(f'cycle-{lease["number"]}-check-output-limit-retry-{check_output_limit_retries}.json',record)
-                        continue
-                    if content_hash(model.model_dump())!=candidate_before:raise _Hold('Candidate content changed during the fresh checker request.')
-                    try:
-                        okay=validate_review(report,bindings,'2d',requested,list(RULES),documents,{a['artifact_id'] for a in rendered},owners,params,
-                            {v:{a['artifact_id'] for a in items if a['view_id']==v} for v in requested},
-                            allow_customer_references=bool(reference_parameters) and not reference_failures
-                                and bool(reference_audit.get('coverage_complete')),
-                            reference_control_ids=set(reference_parameters),reference_evidence_parameter_ids=reference_review_evidence,
-                            practical_customer_review=True)
-                    except ReviewFindingReferenceError as error:
-                        spare=MAX_REQUESTS-request_count-remaining
-                        next_cycle=needed if cycle==0 and spare>=needed else 0
-                        if len(check_finding_reference_retries)>=MAX_CHECK_FINDING_REFERENCE_RETRIES or spare<=next_cycle:
-                            raise
-                        record={'cycle':lease['number'],'failed_request_count':request_count,
-                            'requested_view_ids':requested,'bindings':bindings.model_dump(),
-                            'remaining_ordinary_checks_reserved':remaining,'next_cycle_requests_reserved':next_cycle,
-                            'invalid_finding_references':error.issues,'new_drawing_cycle':False,'invalid_report_accepted':False}
-                        check_finding_reference_retries.append(record)
-                        save(f'cycle-{lease["number"]}-check-finding-reference-retry.json',record)
-                        retry_context=json.loads(content[0]['text'])
-                        retry_context['host_review_reference_feedback']=error.issues
-                        request_content=[_text(retry_context),*content[1:]]
-                        continue
-                    break
-                resolved,resolution_issues=_validate_group_resolutions(report,required_resolutions,rendered,documents)
-                resolved_held_ids.update(resolved);group_resolution_issues.extend(resolution_issues)
-                okay=okay and not resolution_issues
-                for verdict in report.views:
-                    if verdict.status!='PASS' and not okay:continue
-                    source=source_views[verdict.view_id]
-                    if not any(ref.document_id==source.document_id and ref.page==source.page and
-                        (ref.region is None or (ref.region[0]<source.region[2] and source.region[0]<ref.region[2] and
-                         ref.region[1]<source.region[3] and source.region[1]<ref.region[3])) for ref in verdict.source_refs):
-                        raise _Hold('A passed source view must cite its own original document/page/region, not only a different reference view.')
-                    if not any(a['view_id']==verdict.view_id and a['artifact_id'].endswith(('.png','.pdf')) and
-                        any(ref.artifact_id==a['artifact_id'] for ref in verdict.artifact_refs) for a in items):
-                        raise _Hold('A passed view must cite its own actual PDF or saved-PDF raster; SVG metadata alone is not visual evidence.')
-                last_review.append(report.model_dump());reports.append(report.model_dump());passed=passed and okay
-                save(f'cycle-{lease["number"]}-summary-{offset//2}.json',{'event':'summary_after_check','accepted':okay,'report':report.model_dump(),
-                    'group_resolution_issues':resolution_issues,'lesson_status':'SKIP'})
-                save(f'cycle-{lease["number"]}-group-resolutions-{offset//2}.json',{'bindings':bindings.model_dump(),
-                    'required_group_ids':[item['group_id'] for item in required_resolutions],'resolved_group_ids':sorted(resolved),
-                    'unresolved_group_ids':[item['group_id'] for item in required_resolutions if item['group_id'] not in resolved],
-                    'issues':resolution_issues,'normal_review_and_all_other_gates_still_required':True})
-            pending=[issue for view in model.drawings for issue in view.pending]
-            if pending:passed=False;issues.extend(pending)
-            if local_failures:issues.extend(local_failures)
-            issues.extend(group_resolution_issues)
-            held_ids=[ident for ident in held_ids if ident not in resolved_held_ids]
-            prior_group_questions=[question for question in prior_group_questions if question['group_id'] in held_ids]
-            if held_ids:
-                passed=False;issues.append('Unresolved automatic source groups retained conservatively: '+', '.join(held_ids[:20]))
-            combined_hash=content_hash(last_review);qualified=any(report['verdict']=='PASS_WITH_LIMITS' for report in last_review)
-            ledger.note_review(lease['lease_id'],candidate_sha256=candidate_hash,
-                artifacts_sha256=content_hash(rendered),report_sha256=combined_hash,
-                verdict=('PASS_WITH_LIMITS' if qualified else 'PASS') if passed else 'REVISE',accepted=passed)
-            if passed:
-                qualifications=list(dict.fromkeys([text for report in last_review if report['verdict']=='PASS_WITH_LIMITS'
-                    for text in [*report['limitations'],*[finding['observed'] for finding in report['findings'] if finding['kind'] in ('source_uncertainty','design_reference','cosmetic')]]]))
-                model.warnings=list(dict.fromkeys([*model.warnings,*qualifications]))
-                model.drawings=[stamp_review(v,True,[]) for v in model.drawings];accepted=True;issues=list(qualifications);break
-            issues.extend(f.observed for report in last_review for f in ReviewReport.model_validate(report).findings)
-            model.drawings=[stamp_review(v,False,['Current autonomous source/output review is not accepted.']) for v in model.drawings]
-            if cycle==1:break
-            emit('refining_source_groups',68)
-            # Spend the remaining complete-group allowance on refinement. An
-            # unsplit group remains intact and must receive a definitive API
-            # decision; it never becomes accepted because a budget was reached.
-            cap=min(MAX_GROUPS_PER_DRAWING_SET,(MAX_REQUESTS-request_count-(len(drawings)+1)//2-int(bool(required_controls) and not title_only_baseline))*BATCH_GROUPS)
-            if cap<sum(len(c['groups']) for c in catalogs):
-                raise _Hold('Remaining bounded requests cannot classify and check the complete repair group.')
-            refinement_targets=_refinement_group_targets(last_review,groups,drawings,rendered,held_ids)
-            save(f'cycle-{lease["number"]}-refinement-targets.json',{'unresolved_held_group_ids':held_ids,
-                'fresh_checker_target_group_ids':sorted(refinement_targets-set(held_ids)),
-                'refinement_group_ids':sorted(refinement_targets),'semantic_decision':'none; fresh API reclassification and complete final review still required'})
-            refined=[]
-            for n,c in enumerate(catalogs):
-                targets=[g['group_id'] for g in c['groups'] if g['group_id'] in refinement_targets]
-                capacity=cap-sum(len(other['groups']) for other in refined)-sum(len(other['groups']) for other in catalogs[n+1:])
-                refined.append(refine_catalog(c,targets,catalog_parts[n],
-                    max_groups=min(MAX_GROUPS_PER_VIEW,capacity),allow_partial=True) if targets else c)
-            catalogs=refined
-            number=0
-            for catalog in catalogs:
-                for group in catalog['groups']:number+=1;group['group_id']=f'G{number:06d}'
-            if number>MAX_GROUPS_PER_DRAWING_SET:raise _Hold('Refined source groups exceed the bounded catalog; no groups were merged or omitted.')
+                    resolved,resolution_issues=_validate_group_resolutions(report,required_resolutions,rendered,documents)
+                    resolved_held_ids.update(resolved);group_resolution_issues.extend(resolution_issues)
+                    okay=okay and not resolution_issues
+                    for verdict in report.views:
+                        if verdict.status!='PASS' and not okay:continue
+                        source=source_views[verdict.view_id]
+                        if not any(ref.document_id==source.document_id and ref.page==source.page and
+                            (ref.region is None or (ref.region[0]<source.region[2] and source.region[0]<ref.region[2] and
+                             ref.region[1]<source.region[3] and source.region[1]<ref.region[3])) for ref in verdict.source_refs):
+                            raise _Hold('A passed source view must cite its own original document/page/region, not only a different reference view.')
+                        if not any(a['view_id']==verdict.view_id and a['artifact_id'].endswith(('.png','.pdf')) and
+                            any(ref.artifact_id==a['artifact_id'] for ref in verdict.artifact_refs) for a in items):
+                            raise _Hold('A passed view must cite its own actual PDF or saved-PDF raster; SVG metadata alone is not visual evidence.')
+                    last_review.append(report.model_dump());reports.append(report.model_dump());passed=passed and okay
+                    save(f'cycle-{lease["number"]}-summary-{offset//2}.json',{'event':'summary_after_check','accepted':okay,'report':report.model_dump(),
+                        'group_resolution_issues':resolution_issues,'lesson_status':'SKIP'})
+                    save(f'cycle-{lease["number"]}-group-resolutions-{offset//2}.json',{'bindings':bindings.model_dump(),
+                        'required_group_ids':[item['group_id'] for item in required_resolutions],'resolved_group_ids':sorted(resolved),
+                        'unresolved_group_ids':[item['group_id'] for item in required_resolutions if item['group_id'] not in resolved],
+                        'issues':resolution_issues,'normal_review_and_all_other_gates_still_required':True})
+                pending=[issue for view in model.drawings for issue in view.pending]
+                if pending:passed=False;issues.extend(pending)
+                if local_failures:issues.extend(local_failures)
+                issues.extend(group_resolution_issues)
+                held_ids=[ident for ident in held_ids if ident not in resolved_held_ids]
+                prior_group_questions=[question for question in prior_group_questions if question['group_id'] in held_ids]
+                if held_ids:
+                    passed=False;issues.append('Unresolved automatic source groups retained conservatively: '+', '.join(held_ids[:20]))
+                combined_hash=content_hash(last_review);qualified=any(report['verdict']=='PASS_WITH_LIMITS' for report in last_review)
+                active_ledger.note_review(lease['lease_id'],candidate_sha256=candidate_hash,
+                    artifacts_sha256=content_hash(rendered),report_sha256=combined_hash,
+                    verdict=('PASS_WITH_LIMITS' if qualified else 'PASS') if passed else 'REVISE',accepted=passed)
+                if passed:
+                    qualifications=list(dict.fromkeys([text for report in last_review if report['verdict']=='PASS_WITH_LIMITS'
+                        for text in [*report['limitations'],*[finding['observed'] for finding in report['findings'] if finding['kind'] in ('source_uncertainty','design_reference','cosmetic')]]]))
+                    model.warnings=list(dict.fromkeys([*model.warnings,*qualifications]))
+                    model.drawings=[stamp_review(v,True,[]) for v in model.drawings];accepted=True;issues=list(qualifications);break
+                issues.extend(f.observed for report in last_review for f in ReviewReport.model_validate(report).findings)
+                model.drawings=[stamp_review(v,False,['Current autonomous source/output review is not accepted.']) for v in model.drawings]
+                if cycle==1:break
+                emit('refining_source_groups',68)
+                # Spend the remaining complete-group allowance on refinement. An
+                # unsplit group remains intact and must receive a definitive API
+                # decision; it never becomes accepted because a budget was reached.
+                cap=min(MAX_GROUPS_PER_DRAWING_SET,(MAX_REQUESTS-request_count-(len(drawings)+1)//2-int(bool(required_controls) and not title_only_baseline))*BATCH_GROUPS)
+                if cap<sum(len(c['groups']) for c in catalogs):
+                    raise _Hold('Remaining bounded requests cannot classify and check the complete repair group.')
+                refinement_targets=_refinement_group_targets(last_review,groups,drawings,rendered,held_ids)
+                save(f'cycle-{lease["number"]}-refinement-targets.json',{'unresolved_held_group_ids':held_ids,
+                    'fresh_checker_target_group_ids':sorted(refinement_targets-set(held_ids)),
+                    'refinement_group_ids':sorted(refinement_targets),'semantic_decision':'none; fresh API reclassification and complete final review still required'})
+                refined=[]
+                for n,c in enumerate(catalogs):
+                    targets=[g['group_id'] for g in c['groups'] if g['group_id'] in refinement_targets]
+                    capacity=cap-sum(len(other['groups']) for other in refined)-sum(len(other['groups']) for other in catalogs[n+1:])
+                    refined.append(refine_catalog(c,targets,catalog_parts[n],
+                        max_groups=min(MAX_GROUPS_PER_VIEW,capacity),allow_partial=True) if targets else c)
+                catalogs=refined
+                number=0
+                for catalog in catalogs:
+                    for group in catalog['groups']:number+=1;group['group_id']=f'G{number:06d}'
+                if number>MAX_GROUPS_PER_DRAWING_SET:raise _Hold('Refined source groups exceed the bounded catalog; no groups were merged or omitted.')
+            return accepted, qualifications, issues
+
+        if not individual_views:
+            accepted, qualifications, scoped_issues = draw_scope(index.views, ledger, catalog_parts, catalogs)
+            issues.extend(scoped_issues)
+            return result()
+
+        if legacy_fallback:
+            if not legacy_fallback.retire_legacy_source_fallback():
+                raise _Hold("The legacy source scope changed during preflight.")
+            legacy_fallback = None
+        ledger = candidate_ledger
+        ledger.pin_scope()
+        view_queue = ViewQueue(ledger, project_id, documents, index.views)
+        if required_controls:
+            reference_templates = ([originals[v.id] for v in index.views] if title_only_baseline or reference_only_baseline
+                                   else compile_drawings(inventory, base))
+        instruction_sha = hashlib.sha256(instruction.encode()).hexdigest()
+        catalog_by_view = {part["views"][0]["id"]: (part, catalog) for part, catalog in zip(catalog_parts, catalogs)}
+        per_view_artifacts = {}
+        prep_requests = request_count
+        view_request_total = 0
+        for target in index.views:
+            control()
+            active_view = target.id
+            active_ledger = view_queue.for_view(target.id)
+            output = root_output / "view-runs" / _key(target.id)
+            output.mkdir(parents=True, exist_ok=True)
+            view_request_base = len(usage)
+            request_count = 0
+            last_complete_output = None
+            lease = None
+            scoped_issues = []
+            view_pass = False
+            view_notes = []
+            model.drawings = []
+            selected = view_queue.read(target.id)
+            if selected:
+                drawing, published, view_pass, view_notes, saved_reference_plan = selected
+                if saved_reference_plan is not None:
+                    if locked_reference_plan is not None and content_hash(locked_reference_plan) != content_hash(saved_reference_plan):
+                        raise _Hold("The saved drawings use incompatible shared reference plans.")
+                    locked_reference_plan = saved_reference_plan
+                model.drawings = [drawing]
+                per_view_artifacts[target.id] = published
+            artifact_start = len(artifacts)
+            report_start = len(reports)
+            try:
+                pending = view_queue.pending_check(target.id)
+                if pending:
+                    lease = pending[0]
+                    prior_drawing = DrawingView.model_validate(pending[1]["drawing"])
+                    if prior_drawing.semantic_snapshot != semantic_fingerprint(model):
+                        raise _Hold("The resumed view uses different source facts.")
+                    emit("checking_drawings", 56)
+                    drawing, published, saved_reports, view_pass, view_notes, saved_plan = run_pending_view_check(
+                        view_queue, target, pending, call, documents, _validate_group_resolutions, RULES)
+                    model.drawings = [drawing]
+                    per_view_artifacts[target.id] = published
+                    reports.extend(saved_reports)
+                    locked_reference_plan = saved_plan
+                    view_queue.save(target.id, drawing, published, saved_reports, view_pass, view_notes,
+                                    locked_reference_plan, root_output, lease["metadata"]["run_id"])
+                    selected = view_queue.read(target.id)
+                if not view_pass and active_ledger.snapshot()["can_start_drawing"]:
+                    scoped_parts, scoped_catalogs = ([catalog_by_view[target.id][0]], [catalog_by_view[target.id][1]]) if target.id in catalog_by_view else ([], [])
+                    view_pass, view_notes, scoped_issues = draw_scope([target], active_ledger, scoped_parts, scoped_catalogs)
+            except (ValueError, AIError) as error:
+                control()
+                if error is control_error:
+                    raise
+                scoped_issues.append("This view requires review (" + getattr(error, "category", "validation") + ").")
+                latest = active_ledger.snapshot()["latest_cycle"]
+                if latest and latest["state"] in ("reserved", "candidate_ready"):
+                    active_ledger.note_failure(latest["lease_id"], phase=stage, category=getattr(error, "category", "local_gate"))
+                if selected:
+                    model.drawings = [selected[0]]
+                elif last_complete_output:
+                    model.drawings = last_complete_output["model"].drawings
+                elif not any(item["view_id"] == target.id for item in artifacts[artifact_start:]):
+                    model.drawings = []
+            finally:
+                output = root_output
+            if model.drawings:
+                drawing = model.drawings[0]
+                if not view_pass:
+                    drawing = stamp_review(drawing, False, scoped_issues or ["View needs review."])
+                settled_views[target.id] = drawing
+                if last_complete_output:
+                    published = [item for item in artifacts[artifact_start:] if item["view_id"] == target.id
+                                 and item["artifact_id"].startswith(f'cycle-{last_complete_output["cycle"]}-')]
+                    if {Path(item["path"]).suffix for item in published} >= {".pdf", ".png"}:
+                        per_view_artifacts[target.id] = published
+                        view_queue.save(target.id, drawing, published, reports[report_start:], view_pass, view_notes,
+                                        locked_reference_plan, root_output, run_id)
+            state = active_ledger.snapshot()
+            view_results.append({"view_id": target.id, "cycles": state["cycles_used"],
+                                 "accepted": view_pass, "issues": scoped_issues})
+            issues.extend(scoped_issues)
+            qualifications.extend(view_notes)
+            view_request_total += max(request_count, len(usage) - view_request_base)
+            assemble_working_views(root_output, settled_views, per_view_artifacts, view_results)
+        active_view = ""
+        lease = None
+        model.drawings = [settled_views[v.id] for v in index.views if v.id in settled_views]
+        last_complete_output = None
+        request_count = prep_requests + view_request_total
+        accepted = len(model.drawings) == len(index.views) and all(v["accepted"] for v in view_results)
+        if accepted:
+            assembled = assemble_working_views(root_output, settled_views, per_view_artifacts, view_results)
+            try:
+                if locked_reference_plan is not None:
+                    anchors = build_anchor_catalog(inventory, model.drawings, extraction=extraction)
+                    final_references = resolve_reference_plan(locked_reference_plan, extraction=extraction,
+                        documents=documents,inventory=inventory,drawings=model.drawings,anchor_catalog=anchors)
+                    def reference_evidence(annotation):
+                        evidence = annotation.model_dump(exclude={"provenance_digest"})
+                        evidence["provenance"].pop("anchor_catalog_sha256", None)
+                        return evidence
+                    if any([reference_evidence(annotation) for annotation in view.reference_annotations]
+                           != [reference_evidence(annotation)
+                               for annotation in final_references["annotations_by_view"][view.id]]
+                           for view in model.drawings):
+                        raise _Hold("Shared references changed in the assembled drawings.")
+                    reference_parameters=final_references["reference_parameters"]
+                    for view in model.drawings:
+                        for annotation in view.reference_annotations:
+                            reference_parameters[annotation.control_id]["provenance_digest"] = annotation.provenance_digest
+                    reference_audit=final_references["audit"]
+                correspondence_report = merge_view_reviews(call, model, documents, index, assembled,
+                    extraction, source_crops, project_id, run_id, source_hash, prompt_pins, root_output)
+                save('assembled-correspondence.json',correspondence_report)
+                accepted = correspondence_report["accepted"]
+            except (AIError, ValueError) as error:
+                control()
+                accepted = False
+                issues.append(f"The assembled correspondence could not be verified ({getattr(error, 'category', 'validation')}).")
+            if not accepted:
+                issues.append("The assembled 2D views require a cross-view review.")
+        if not accepted:
+            model.drawings = [stamp_review(view, False, issues[-1:] or ["The complete view set needs review."])
+                              for view in model.drawings]
+        if model.drawings:
+            state = view_queue.summary()
+            last_complete_output = {"cycle": state["cycles_used"]}
+        artifacts = assemble_working_views(root_output, settled_views, per_view_artifacts, view_results)
         return result()
     except Exception as error:
         if error is control_error or 'cancel' in type(error).__name__.lower() or 'pause' in type(error).__name__.lower():
@@ -1481,7 +1714,7 @@ def run_autonomous_2d(gateway,documents,output_dir,*,project_id,run_id,instructi
         layout_failure=isinstance(error,_NoLane)
         if layout_failure:
             incomplete_output_cycle=lease['number'] if lease else None
-            if last_complete_output:
+            if last_complete_output and 'model' in last_complete_output:
                 model=last_complete_output['model'].model_copy(deep=True)
                 reference_parameters=copy.deepcopy(last_complete_output['reference_parameters'])
                 reference_audit=copy.deepcopy(last_complete_output['reference_audit'])

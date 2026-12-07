@@ -11,6 +11,13 @@ FormToPart Studio is a Windows workspace for reviewing customer PDFs, creating 2
 - `Codex-skills/` is the Effective Version 7 distribution. Start with its [README](Codex-skills/README.md), [manifest](Codex-skills/manifest.json) and [validation evidence](Codex-skills/evidence/validation-summary.json).
 - `docs/` is the GitHub Pages publishing source. Repository guidance and product engineering documents live at the root.
 
+## Version 1.0 drawing backend
+
+- Follow the normal project routes in the Studio service. The SDK manager delegates to a source-scoped Drawing Agent or Check Agent. Keep durable work ordering, budget reservations, report validation, and publication in Python.
+- Use one 2D allowance per output plan or elevation and one 3D allowance per queued model or draft. Resume against the original operation. A pinned candidate may receive its outstanding check without spending a new draw cycle.
+- Check actual artifacts independently and require assembled 2D correspondence before marking the group ready. Stage 3 starts through an explicit generation request after the 2D queue finishes.
+- Screen **Describe your changes** before persisting a job. Keep protected prompts, project content, and credentials out of SDK trace records. Validate release dependencies with the SDK version in `requirements.txt`.
+
 ## Development workflow
 
 1. Identify the affected behavior and trace it from the UI or skill entry point to the code and project state that own it. Use [architecture.md](architecture.md) for the code map.

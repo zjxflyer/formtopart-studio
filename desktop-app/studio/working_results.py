@@ -17,7 +17,8 @@ def _run_folder(repository, job):
 
 def _result_at(folder, job, artifact_id=None, group=None):
     kind='3d' if job.get('kind') in ('generate3d','edit3d') else '2d'
-    manifests=[folder/'3d'/'workflow-3d.json'] if kind=='3d' else [folder/f'cycle-{cycle}-working-result.json' for cycle in (2,1)]
+    manifests=([folder/'3d'/'workflow-3d.json'] if kind=='3d' else
+               [folder/'working-result.json', *(folder/f'cycle-{cycle}-working-result.json' for cycle in (2,1))])
     for manifest in manifests:
         try:
             if not manifest.is_file() or manifest.stat().st_size>1024*1024:continue
@@ -157,8 +158,10 @@ def _owned_group_directory(runs_root, token, group_id):
 
 
 def _group_paths(folder, job):
+    from .drawing_group_discovery import MAX_DRAWING_GROUPS
+
     runs_root=folder.parent.resolve()
-    for group in job.get('groups_2d',[])[:4]:
+    for group in job.get('groups_2d',[])[:MAX_DRAWING_GROUPS]:
         group_id=group.get('id','')
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',group_id):continue
         source_directory=_owned_group_directory(runs_root,group.get('source_run_id',folder.name),group_id)

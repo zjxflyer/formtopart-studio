@@ -9,7 +9,7 @@ from .api_drawing_workflow import _source_identity, content_hash
 from .autonomous_2d import AutonomousIndexedView, MAX_VIEWS, _page_atlas, _sha, _text
 from .drawing_workflow import _image
 
-MAX_DRAWING_GROUPS = 4
+MAX_DRAWING_GROUPS = 10
 PageDirection = Literal['page-up', 'page-down', 'page-left', 'page-right']
 NormalizedCoordinate = Annotated[float, Field(ge=0, le=1)]
 PagePoint = Annotated[list[NormalizedCoordinate], Field(min_length=2, max_length=2)]
